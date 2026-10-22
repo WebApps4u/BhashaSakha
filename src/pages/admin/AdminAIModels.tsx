@@ -2,15 +2,13 @@ import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react
 import { Link } from 'react-router-dom'
 import { AlertTriangle, ArrowDown, ArrowUp, CheckCircle2, ChevronDown, FlaskConical, Hash, Loader2, Plus, RefreshCw, Save, Trash2, Undo2 } from 'lucide-react'
 import { useGlobalLoading } from '@/hooks/useGlobalLoading'
-import { adminApi, type AiModelView, type AiOverview, type AiProviderView, type ProbeResult } from '@/lib/adminApi'
+import { adminApi, describePlanLimit, type AiModelView, type AiOverview, type AiProviderView, type ProbeResult } from '@/lib/adminApi'
 import { ModelInput, ProbeResultLine } from '@/components/admin/AiParts'
 import { useProviderModels } from '@/hooks/useProviderModels'
 
 type DraftStep = { provider_id: string; provider_model_name: string }
 type RouteTest = { ok: boolean; attempts: Array<ProbeResult & { provider_name: string; provider_model_name: string | null; skipped?: boolean }> }
 
-const limitText = (limit: { enabled: boolean; monthly_request_limit: number }) =>
-  !limit.enabled ? 'not included' : limit.monthly_request_limit > 0 ? `${limit.monthly_request_limit.toLocaleString()} / month` : 'unlimited'
 
 export default function AdminAIModels() {
   const { wrapFn } = useGlobalLoading()
@@ -149,7 +147,7 @@ function ModelCard({ model, providers, onSaved }: { model: AiModelView; provider
               ? model.limits
                   .slice()
                   .sort((a, b) => a.plan_code.localeCompare(b.plan_code))
-                  .map((l) => `${l.plan_code}: ${limitText(l)}`)
+                  .map((l) => `${l.plan_code}: ${describePlanLimit(l)}`)
                   .join(' · ')
               : 'No plan limits set'}{' '}
             · <Link to="/admin/ai/entitlements" className="underline">edit limits</Link>

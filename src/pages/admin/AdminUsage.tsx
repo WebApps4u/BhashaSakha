@@ -1,11 +1,24 @@
 import { useCallback, useEffect, useMemo, useState, type ReactNode } from 'react'
 import { AlertTriangle, Ban, CheckCircle2, Loader2, RefreshCw, RotateCcw, Search, Settings2, Users, X, XCircle, Zap } from 'lucide-react'
 import { useGlobalLoading } from '@/hooks/useGlobalLoading'
-import { adminApi, timeAgo, type AiOverview } from '@/lib/adminApi'
+import { adminApi, describePlanLimit, timeAgo, type AiOverview } from '@/lib/adminApi'
 
 type QuotaState = 'ok' | 'near' | 'exhausted' | 'disabled'
 
-type Quota = { model_pk: string; model_id: string; display_name: string; used: number; limit: number | null; remaining: number | null; state: QuotaState; overridden: boolean }
+type Quota = {
+  model_pk: string
+  model_id: string
+  display_name: string
+  used: number
+  limit: number | null
+  remaining: number | null
+  chars_in?: number
+  chars_in_limit?: number | null
+  chars_out?: number
+  chars_out_limit?: number | null
+  state: QuotaState
+  overridden: boolean
+}
 
 type UserUsage = {
   user_id: string
@@ -323,9 +336,20 @@ function PlanBars({ usage }: { usage: UserUsage['plan_usage'] }) {
   )
 }
 
+function MiniBar({ used, limit, state }: { used: number; limit: number | null; state: QuotaState }) {
+  const pct = limit ? Math.min(100, Math.round((used / limit) * 100)) : 0
+  return (
+    <div className="mt-1 h-1.5 rounded-full bg-slate-100">
+      {state === 'disabled' ? <div className="h-full w-full rounded-full bg-slate-300" /> : limit ? <div className={'h-full rounded-full ' + STATE_STYLE[state].bar} style={{ width: `${Math.max(2, pct)}%` }} /> : null}
+    </div>
+  )
+}
+
 function QuotaBar({ quota: q }: { quota: Quota }) {
-  const pct = q.limit ? Math.min(100, Math.round((q.used / q.limit) * 100)) : 0
-  const style = STATE_STYLE[q.state]
+  const charLines = [
+    { label: 'chars in', used: q.chars_in ?? 0, limit: q.chars_in_limit ?? null },
+    { label: 'chars out', used: q.chars_out ?? 0, limit: q.chars_out_limit ?? null },
+  ].filter((c) => c.limit)
   return (
     <div className="max-w-sm">
       <div className="flex items-baseline justify-between gap-3 text-xs">
@@ -338,22 +362,51 @@ function QuotaBar({ quota: q }: { quota: Quota }) {
           {q.remaining != null && q.state !== 'disabled' ? <span className="text-slate-500"> · {fmt(q.remaining)} left</span> : null}
         </span>
       </div>
-      <div className="mt-1 h-1.5 rounded-full bg-slate-100">
-        {q.limit && q.state !== 'disabled' ? <div className={'h-full rounded-full ' + style.bar} style={{ width: `${Math.max(2, pct)}%` }} /> : q.state === 'disabled' ? <div className="h-full w-full rounded-full bg-slate-300" /> : null}
-      </div>
+      <MiniBar used={q.used} limit={q.limit} state={q.state === 'disabled' ? 'disabled' : stateOf(q.used, q.limit)} />
+      {charLines.map((c) => (
+        <div key={c.label} className="mt-1.5">
+          <div className="flex justify-between text-[11px] text-slate-500">
+            <span>{c.label}</span>
+            <span className="tabular-nums">
+              {fmt(c.used)} / {fmt(c.limit!)}
+            </span>
+          </div>
+          <MiniBar used={c.used} limit={c.limit} state={q.state === 'disabled' ? 'disabled' : stateOf(c.used, c.limit)} />
+        </div>
+      ))}
     </div>
   )
 }
 
-type OverrideRow = { model_pk: string; override_enabled: boolean | null; override_monthly_request_limit: number | null }
+type OverrideRow = {
+  model_pk: string
+  override_enabled: boolean | null
+  override_monthly_request_limit: number | null
+  override_monthly_input_unit_limit: number | null
+  override_monthly_output_unit_limit: number | null
+}
+type CustomLimits = { requests: string; charsIn: string; charsOut: string }
 type LimitChoice = 'plan' | 'unlimited' | 'custom' | 'blocked'
 
-const choiceOf = (o: OverrideRow | undefined): { choice: LimitChoice; custom: string } => {
-  if (!o || (o.override_enabled == null && o.override_monthly_request_limit == null)) return { choice: 'plan', custom: '' }
-  if (o.override_enabled === false) return { choice: 'blocked', custom: '' }
-  if (o.override_monthly_request_limit === 0) return { choice: 'unlimited', custom: '' }
-  if (o.override_monthly_request_limit != null) return { choice: 'custom', custom: String(o.override_monthly_request_limit) }
-  return { choice: 'plan', custom: '' }
+const numText = (v: number | null | undefined) => (v == null ? '' : String(v))
+
+const choiceOf = (o: OverrideRow | undefined): { choice: LimitChoice; custom: CustomLimits } => {
+  const custom = { requests: numText(o?.override_monthly_request_limit), charsIn: numText(o?.override_monthly_input_unit_limit), charsOut: numText(o?.override_monthly_output_unit_limit) }
+  const fields = [o?.override_monthly_request_limit, o?.override_monthly_input_unit_limit, o?.override_monthly_output_unit_limit]
+  if (!o || (o.override_enabled == null && fields.every((f) => f == null))) return { choice: 'plan', custom }
+  if (o.override_enabled === false) return { choice: 'blocked', custom }
+  if (fields.every((f) => f === 0 || f == null) && o.override_monthly_request_limit === 0) return { choice: 'unlimited', custom }
+  if (fields.some((f) => f != null)) return { choice: 'custom', custom }
+  return { choice: 'plan', custom }
+}
+
+/** Override payload for a choice. Custom: blank character fields fall back to the plan's limit. */
+const overrideBody = (choice: LimitChoice, custom: CustomLimits) => {
+  const n = (v: string) => (v.trim() === '' ? null : Math.max(0, Math.trunc(Number(v) || 0)))
+  if (choice === 'plan') return { override_enabled: null, override_monthly_request_limit: null, override_monthly_input_unit_limit: null, override_monthly_output_unit_limit: null }
+  if (choice === 'blocked') return { override_enabled: false, override_monthly_request_limit: null, override_monthly_input_unit_limit: null, override_monthly_output_unit_limit: null }
+  if (choice === 'unlimited') return { override_enabled: true, override_monthly_request_limit: 0, override_monthly_input_unit_limit: 0, override_monthly_output_unit_limit: 0 }
+  return { override_enabled: true, override_monthly_request_limit: Math.max(1, n(custom.requests) ?? 1), override_monthly_input_unit_limit: n(custom.charsIn), override_monthly_output_unit_limit: n(custom.charsOut) }
 }
 
 function ManageUserModal({ user, month, onClose, onChanged }: { user: UserUsage; month: string; onClose: () => void; onChanged: () => Promise<void> }) {
@@ -495,15 +548,7 @@ function ManageUserModal({ user, month, onClose, onChanged }: { user: UserUsage;
                 onSave={(choice, custom) =>
                   run(
                     `limit-${m.id}`,
-                    () =>
-                      adminApi('/ai/user-overrides', {
-                        body: {
-                          user_id: user.user_id,
-                          model_pk: m.id,
-                          override_enabled: choice === 'plan' ? null : choice !== 'blocked',
-                          override_monthly_request_limit: choice === 'unlimited' ? 0 : choice === 'custom' ? Math.max(1, Math.trunc(Number(custom) || 0)) : null,
-                        },
-                      }).then(() => undefined),
+                    () => adminApi('/ai/user-overrides', { body: { user_id: user.user_id, model_pk: m.id, ...overrideBody(choice, custom) } }).then(() => undefined),
                     `${m.display_name}: limit updated.`,
                   )
                 }
@@ -538,12 +583,12 @@ function ModelLimitRow({
   quota: Quota | undefined
   override: OverrideRow | undefined
   busy: string | null
-  onSave: (choice: LimitChoice, custom: string) => void
+  onSave: (choice: LimitChoice, custom: CustomLimits) => void
   onReset: () => void
 }) {
   const initial = choiceOf(override)
   const [choice, setChoice] = useState<LimitChoice>(initial.choice)
-  const [custom, setCustom] = useState(initial.custom)
+  const [custom, setCustom] = useState<CustomLimits>(initial.custom)
   useEffect(() => {
     const next = choiceOf(override)
     setChoice(next.choice)
@@ -551,46 +596,69 @@ function ModelLimitRow({
   }, [override])
 
   const planLimit = model.limits.find((l) => l.plan_code === planCode)
-  const planText = !planLimit ? 'not set' : !planLimit.enabled ? 'not included' : planLimit.monthly_request_limit > 0 ? `${fmt(planLimit.monthly_request_limit)}/month` : 'unlimited'
-  const changed = choice !== initial.choice || (choice === 'custom' && custom !== initial.custom)
+  const planText = planLimit ? describePlanLimit(planLimit) : 'not set'
+  const changed = choice !== initial.choice || (choice === 'custom' && JSON.stringify(custom) !== JSON.stringify(initial.custom))
   const used = quota?.used ?? 0
+  const charsIn = quota?.chars_in ?? 0
+  const charsOut = quota?.chars_out ?? 0
+  const field = (key: keyof CustomLimits, label: string, required = false) => (
+    <label className="grid gap-0.5 text-[11px] text-slate-500">
+      {label}
+      <input
+        type="number"
+        min={required ? 1 : 0}
+        value={custom[key]}
+        onChange={(e) => setCustom((c) => ({ ...c, [key]: e.target.value }))}
+        placeholder={required ? 'required' : 'plan default'}
+        className="w-28 rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-sm text-slate-900"
+      />
+    </label>
+  )
 
   return (
-    <li className="grid gap-2 p-3 md:grid-cols-[1fr_auto] md:items-center">
-      <div className="min-w-0">
-        <div className="text-sm font-medium text-slate-900">{model.display_name}</div>
-        <div className="text-xs text-slate-500">
-          Used {fmt(used)} this month · plan default {planText}
+    <li className="space-y-2 p-3">
+      <div className="grid gap-2 md:grid-cols-[1fr_auto] md:items-center">
+        <div className="min-w-0">
+          <div className="text-sm font-medium text-slate-900">{model.display_name}</div>
+          <div className="text-xs text-slate-500">
+            Used {fmt(used)} requests · {fmt(charsIn)} chars in · {fmt(charsOut)} chars out this month
+          </div>
+          <div className="text-xs text-slate-500">Plan default: {planText}</div>
+        </div>
+        <div className="flex flex-wrap items-center gap-2">
+          <select value={choice} onChange={(e) => setChoice(e.target.value as LimitChoice)} className="rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-sm" aria-label={`${model.display_name} limit`}>
+            <option value="plan">Plan default</option>
+            <option value="custom">Custom limits</option>
+            <option value="unlimited">Unlimited</option>
+            <option value="blocked">Blocked</option>
+          </select>
+          <button
+            type="button"
+            onClick={() => onSave(choice, custom)}
+            disabled={!changed || busy !== null || (choice === 'custom' && !(Number(custom.requests) > 0))}
+            className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3 py-1.5 text-sm text-white disabled:opacity-30"
+          >
+            {busy === `limit-${model.id}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />} Save
+          </button>
+          <button
+            type="button"
+            onClick={onReset}
+            disabled={!(used || charsIn || charsOut) || busy !== null}
+            title="Set this month's counts back to 0"
+            className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-30"
+          >
+            {busy === `reset-${model.id}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />} Reset count
+          </button>
         </div>
       </div>
-      <div className="flex flex-wrap items-center gap-2">
-        <select value={choice} onChange={(e) => setChoice(e.target.value as LimitChoice)} className="rounded-xl border border-slate-200 bg-white px-2 py-1.5 text-sm" aria-label={`${model.display_name} limit`}>
-          <option value="plan">Plan default</option>
-          <option value="custom">Custom limit</option>
-          <option value="unlimited">Unlimited</option>
-          <option value="blocked">Blocked</option>
-        </select>
-        {choice === 'custom' ? (
-          <input type="number" min={1} value={custom} onChange={(e) => setCustom(e.target.value)} placeholder="per month" className="w-28 rounded-xl border border-slate-200 px-2 py-1.5 text-sm" aria-label="Custom monthly limit" />
-        ) : null}
-        <button
-          type="button"
-          onClick={() => onSave(choice, custom)}
-          disabled={!changed || busy !== null || (choice === 'custom' && !(Number(custom) > 0))}
-          className="inline-flex items-center gap-1 rounded-xl bg-slate-900 px-3 py-1.5 text-sm text-white disabled:opacity-30"
-        >
-          {busy === `limit-${model.id}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Zap className="h-3.5 w-3.5" />} Save
-        </button>
-        <button
-          type="button"
-          onClick={onReset}
-          disabled={!used || busy !== null}
-          title="Set this month's count back to 0"
-          className="inline-flex items-center gap-1 rounded-xl border border-slate-200 px-3 py-1.5 text-sm text-slate-700 hover:bg-slate-50 disabled:opacity-30"
-        >
-          {busy === `reset-${model.id}` ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <RotateCcw className="h-3.5 w-3.5" />} Reset count
-        </button>
-      </div>
+      {choice === 'custom' ? (
+        <div className="flex flex-wrap gap-3 rounded-lg bg-slate-50 p-2">
+          {field('requests', 'Requests / month', true)}
+          {field('charsIn', 'Chars in / month')}
+          {field('charsOut', 'Chars out / month')}
+          <p className="basis-full text-[11px] text-slate-500">Leave a character field empty to keep the plan's character limit; enter 0 for no character limit.</p>
+        </div>
+      ) : null}
     </li>
   )
 }

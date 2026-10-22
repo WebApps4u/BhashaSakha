@@ -35,7 +35,7 @@ export const getAiOverview = async (supabase) => {
         supabase.from('ai_models').select('id,model_id,display_name,modality,status').order('model_id'),
         supabase.from('ai_model_mappings').select('id,model_pk,provider_id,provider_model_name,status'),
         supabase.from('ai_routing_policies').select('model_pk,status,policy'),
-        supabase.from('ai_plan_entitlements').select('plan_code,model_pk,is_enabled,monthly_request_limit'),
+        supabase.from('ai_plan_entitlements').select('plan_code,model_pk,is_enabled,monthly_request_limit,monthly_input_unit_limit,monthly_output_unit_limit'),
         supabase.from('subscription_plans').select('code,name,is_active').order('code'),
         supabase.from('ai_usage_months').select('model_pk,requests_used').eq('month', month),
     ]);
@@ -83,7 +83,13 @@ export const getAiOverview = async (supabase) => {
         });
         const limits = (entRes.data ?? [])
             .filter((e) => e.model_pk === m.id)
-            .map((e) => ({ plan_code: e.plan_code, enabled: !!e.is_enabled, monthly_request_limit: Number(e.monthly_request_limit ?? 0) }));
+            .map((e) => ({
+            plan_code: e.plan_code,
+            enabled: !!e.is_enabled,
+            monthly_request_limit: Number(e.monthly_request_limit ?? 0),
+            monthly_input_unit_limit: Number(e.monthly_input_unit_limit ?? 0),
+            monthly_output_unit_limit: Number(e.monthly_output_unit_limit ?? 0),
+        }));
         return {
             id: m.id,
             model_id: m.model_id,
@@ -221,7 +227,7 @@ export const getUsageOverview = async (supabase, month) => {
         fetchAll(() => supabase.from('usage_months').select('user_id,requests_used,chars_used,updated_at').eq('month', month)),
         supabase.from('ai_models').select('id,model_id,display_name,status'),
         supabase.from('ai_providers').select('id,key,name'),
-        supabase.from('ai_plan_entitlements').select('plan_code,model_pk,is_enabled,monthly_request_limit'),
+        supabase.from('ai_plan_entitlements').select('plan_code,model_pk,is_enabled,monthly_request_limit,monthly_input_unit_limit,monthly_output_unit_limit'),
     ]);
     const models = (modelsRes.data ?? []);
     const modelById = new Map(models.map((x) => [x.id, x]));
@@ -271,7 +277,10 @@ export const getUsageOverview = async (supabase, month) => {
     const [profilesRes, overridesRes] = await Promise.all([
         userIds.length ? supabase.from('profiles').select('id,email,display_name').in('id', userIds) : { data: [] },
         userIds.length
-            ? supabase.from('ai_user_overrides').select('user_id,model_pk,override_enabled,override_monthly_request_limit').in('user_id', userIds)
+            ? supabase
+                .from('ai_user_overrides')
+                .select('user_id,model_pk,override_enabled,override_monthly_request_limit,override_monthly_input_unit_limit,override_monthly_output_unit_limit')
+                .in('user_id', userIds)
             : { data: [] },
     ]);
     const profiles = new Map((profilesRes.data ?? []).map((p) => [p.id, p]));
@@ -312,20 +321,33 @@ export const getUsageOverview = async (supabase, month) => {
             const model = modelById.get(mpk);
             const ent = entitlements.find((e) => e.plan_code === plan && e.model_pk === mpk);
             const ov = overrides.find((o) => o.user_id === uid && o.model_pk === mpk);
-            const used = Number(rows.find((r) => r.model_pk === mpk)?.requests_used ?? 0);
+            const row = rows.find((r) => r.model_pk === mpk);
+            const used = Number(row?.requests_used ?? 0);
+            const charsIn = Number(row?.input_units_used ?? 0);
+            const charsOut = Number(row?.output_units_used ?? 0);
             const enabled = ov?.override_enabled ?? ent?.is_enabled ?? false;
+            // Same resolution as ai_meter_model_request: user override, else the plan's limit; 0 = unlimited.
             const limit = Number(ov?.override_monthly_request_limit ?? ent?.monthly_request_limit ?? 0);
-            const remaining = limit > 0 ? Math.max(0, limit - used) : null;
-            const state = !enabled ? 'disabled' : limit > 0 && used >= limit ? 'exhausted' : limit > 0 && used / limit >= 0.8 ? 'near' : 'ok';
+            const inLimit = Number(ov?.override_monthly_input_unit_limit ?? ent?.monthly_input_unit_limit ?? 0);
+            const outLimit = Number(ov?.override_monthly_output_unit_limit ?? ent?.monthly_output_unit_limit ?? 0);
+            const dims = [limitState(used, limit), limitState(charsIn, inLimit), limitState(charsOut, outLimit)];
+            const state = !enabled ? 'disabled' : dims.includes('exhausted') ? 'exhausted' : dims.includes('near') ? 'near' : 'ok';
             return {
                 model_pk: mpk,
                 model_id: model?.model_id ?? mpk,
                 display_name: model?.display_name ?? mpk,
                 used,
                 limit: limit > 0 ? limit : null,
-                remaining,
+                remaining: limit > 0 ? Math.max(0, limit - used) : null,
+                chars_in: charsIn,
+                chars_in_limit: inLimit > 0 ? inLimit : null,
+                chars_out: charsOut,
+                chars_out_limit: outLimit > 0 ? outLimit : null,
                 state,
-                overridden: ov?.override_monthly_request_limit != null || ov?.override_enabled != null,
+                overridden: ov?.override_monthly_request_limit != null ||
+                    ov?.override_enabled != null ||
+                    ov?.override_monthly_input_unit_limit != null ||
+                    ov?.override_monthly_output_unit_limit != null,
             };
         })
             .sort((a, b) => (b.limit ? b.used / b.limit : 0) - (a.limit ? a.used / a.limit : 0));

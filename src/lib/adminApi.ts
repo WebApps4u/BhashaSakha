@@ -58,7 +58,7 @@ export type AiModelView = {
   virtual: boolean
   route: AiRouteStep[]
   works: boolean
-  limits: Array<{ plan_code: string; enabled: boolean; monthly_request_limit: number }>
+  limits: Array<{ plan_code: string; enabled: boolean; monthly_request_limit: number; monthly_input_unit_limit: number; monthly_output_unit_limit: number }>
   requests_this_month: number
 }
 
@@ -71,4 +71,13 @@ export type ProbeResult = {
   key_source: string | null
   message: string
   preview: string | null
+}
+
+/** "50 / month · 25,000 chars in" — request and character limits of one plan (0 = unlimited). */
+export const describePlanLimit = (l: { enabled: boolean; monthly_request_limit: number; monthly_input_unit_limit?: number; monthly_output_unit_limit?: number }) => {
+  if (!l.enabled) return 'not included'
+  const parts = [l.monthly_request_limit > 0 ? `${l.monthly_request_limit.toLocaleString()} / month` : 'unlimited requests']
+  if (l.monthly_input_unit_limit) parts.push(`${l.monthly_input_unit_limit.toLocaleString()} chars in`)
+  if (l.monthly_output_unit_limit) parts.push(`${l.monthly_output_unit_limit.toLocaleString()} chars out`)
+  return parts.length === 1 && l.monthly_request_limit === 0 ? 'unlimited' : parts.join(' · ')
 }
