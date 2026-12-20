@@ -129,7 +129,7 @@ const requireUser = async (req: Request, res: Response, next: NextFunction) => {
 router.post('/', requireUser, receive, async (req: Request, res: Response): Promise<void> => {
   try {
     const file = (req as any).file as { buffer: Buffer; mimetype: string } | undefined
-    if (!file?.buffer?.length) {
+    if (!file || file.buffer.length < 500) {
       res.status(400).json({ success: false, error: 'audio is required' })
       return
     }
@@ -137,7 +137,9 @@ router.post('/', requireUser, receive, async (req: Request, res: Response): Prom
     const language = /^[a-z]{2,3}(-[a-z0-9]+)*$/i.test(rawLang) ? rawLang.toLowerCase().split('-')[0] : ''
 
     const conn = await getMacMiniConnection(serviceClient())
+    const startedAt = Date.now()
     const own = conn ? await transcribeMacMini({ conn, audio: file.buffer, mimeType: file.mimetype, language }) : null
+    res.setHeader('Server-Timing', `macmini;dur=${Date.now() - startedAt}`)
     if (own) {
       res.status(200).json({ success: true, text: own.text, language: own.language, provider: 'macmini' })
       return

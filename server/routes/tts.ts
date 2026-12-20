@@ -445,7 +445,9 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       if (!audio) {
         const conn = await getMacMiniConnection(getSupabaseServiceRoleKey() ? adminClient() : null)
         if (!conn) return false
+        const startedAt = Date.now()
         audio = await synthMacMini({ conn, text: trimmed, voice: macMiniVoice, speed: baseKey.r })
+        res.setHeader('Server-Timing', `macmini;dur=${Date.now() - startedAt}`)
         if (!audio) return false
         await storagePut({ cacheKey: key, lang, contentType: audio.contentType, buf: audio.buf }).catch(() => undefined)
       }

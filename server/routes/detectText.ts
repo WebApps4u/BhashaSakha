@@ -182,7 +182,9 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       return
     }
 
+    const startedAt = Date.now()
     const own = await detectWithMacMini(text)
+    res.setHeader('Server-Timing', `macmini;dur=${Date.now() - startedAt}`)
     if (own) {
       res.status(200).json({ success: true, language: own })
       return

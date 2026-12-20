@@ -155,7 +155,9 @@ export function useServerCaptions({
     if (!clip || clip.recorder.state === 'inactive') return Promise.resolve()
     return new Promise<void>((resolve) => {
       clip.recorder.onstop = () => {
-        if (clip.voiceMs >= MIN_VOICE_MS && clip.chunks.length) send(new Blob(clip.chunks, { type: clip.recorder.mimeType }), clip)
+        const blob = new Blob(clip.chunks, { type: clip.recorder.mimeType })
+        // Anything smaller is an empty container without sound.
+        if (clip.voiceMs >= MIN_VOICE_MS && blob.size >= 1000) send(blob, clip)
         resolve()
       }
       clip.recorder.stop()
