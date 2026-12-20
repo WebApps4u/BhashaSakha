@@ -307,7 +307,17 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       }
     }
 
-    const prompt =
+    // Spoken Hindi arrives with small spelling slips, and the Mac mini model then guesses: "open my account"
+    // became "close", "fever" became "headache". Asked to correct the sentence first, it gets them right.
+    const sourceLang = typeof (req.body as any)?.source_lang === 'string' ? baseLang(String((req.body as any).source_lang)) : ''
+    const spokenHindi = sourceLang === 'hi' && /[\u0900-\u097F]/.test(text) && targets.length === 1 && baseLang(targets[0]) === 'en'
+    const spokenHindiPrompt =
+      'You translate spoken Hindi to English. The Hindi was written down by speech recognition and has spelling mistakes ' +
+      '(for example ख written as क, भ as ब, ध as द). Return ONLY valid JSON with keys in this order: ' +
+      'corrected (the same sentence with every misspelled Hindi word corrected), detected_language ("hi") and ' +
+      `translations (object: ${targets[0]} -> the English translation of corrected). Do not leave anything out.`
+
+    const prompt = spokenHindi ? spokenHindiPrompt :
       'You are a translation engine. ' +
       'Task: detect the input language and translate the text into each requested target language code. ' +
       'Return ONLY valid JSON (no markdown) with keys: ' +
@@ -329,9 +339,13 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
     // The Mac mini model usually gets weekdays wrong in Hindi, so those sentences go to the cloud model
     // first. When it is down or the user is over the limit, the check below decides if the Mac mini may answer.
     const weekdayRisk = targets.some((t) => baseLang(t) !== 'en') && mentionsWeekday(text)
-    // Spoken Hindi arrives with small spelling slips. The cloud model sees through them; the Mac mini model
-    // turned "open my account" into "close" and "fever" into "headache".
-    const hindiSource = /[\u0900-\u097F]/.test(text)
+    // Other Devanagari text (Marathi, several targets, unknown source) does not get the correction step.
+    const uncorrectedSource = !spokenHindi && /[\u0900-\u097F]/.test(text)
+    const factsKept = (json: any) => {
+      const corrected = typeof json?.corrected === 'string' ? json.corrected : ''
+      if (spokenHindi && !corrected) return false
+      return targets.every((t) => [text, corrected].every((s) => !s || keepsFacts(s, json?.translations?.[t], baseLang(t))))
+    }
 
     const inputUnits = promptText.length
     let modelResult: Awaited<ReturnType<typeof runModelRequest>>
@@ -344,8 +358,8 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         unitCounts: { inputUnits, outputUnits: 0 },
         selfHostedOnly: !!overLimit,
         noSelfHosted: !macMiniSuits(text, targets, policy),
-        selfHostedLast: weekdayRisk || hindiSource,
-        acceptSelfHosted: (json) => targets.every((t) => keepsFacts(text, (json as any)?.translations?.[t], baseLang(t))),
+        selfHostedLast: weekdayRisk || uncorrectedSource,
+        acceptSelfHosted: factsKept,
         allowedModels: resolved.allowed,
       })
     } catch (err) {

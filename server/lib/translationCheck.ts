@@ -5,7 +5,7 @@
 const DAYS: Array<[RegExp, string]> = [
   [/\bmondays?\b|\bsom[vw]aa?r\b|सोमवार/giu, 'mon'],
   [/\btuesdays?\b|\bmangal[vw]aa?r\b|मंगलवार|मङ्गलवार/giu, 'tue'],
-  [/\bwednesdays?\b|\bbudh[vw]aa?r\b|बुधवार/giu, 'wed'],
+  [/\bwednesdays?\b|\bbudh[vw]aa?r\b|ब[ुू](?:ध|द|द्ध)्?वार/giu, 'wed'],
   [/\bthursdays?\b|\bgur[uo]o?[vw]aa?r\b|गुर[ुू]वार|बृहस्पतिवार|वीरवार/giu, 'thu'],
   [/\bfridays?\b|\bshukra?[vw]aa?r\b|शुक्रवार/giu, 'fri'],
   [/\bsaturdays?\b|\bshani[vw]aa?r\b|शनिवार/giu, 'sat'],

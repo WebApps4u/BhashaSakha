@@ -144,7 +144,7 @@ export function useLiveController({
         'Content-Type': 'application/json',
         ...(accessToken ? { Authorization: `Bearer ${accessToken}` } : {}),
       },
-      body: JSON.stringify({ text, targets }),
+      body: JSON.stringify({ text, targets, source_lang: sourceLang }),
     })
 
     const json = (await resp.json()) as {
