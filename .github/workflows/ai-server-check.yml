@@ -1,0 +1,53 @@
+name: AI server check
+
+# Asks the live app whether the AI server (Mac mini) answers. When it stops answering, this run fails,
+# which makes GitHub email the owner, and one issue is opened. While that issue is open the check stays
+# quiet; when the server answers again the issue is closed.
+
+on:
+  schedule:
+    - cron: '7,22,37,52 * * * *'
+  workflow_dispatch:
+
+permissions:
+  issues: write
+
+concurrency: ai-server-check
+
+jobs:
+  check:
+    runs-on: ubuntu-latest
+    timeout-minutes: 8
+    env:
+      GH_TOKEN: ${{ github.token }}
+      GH_REPO: ${{ github.repository }}
+      URL: https://live.prabalya.com/api/health/ai
+      TITLE: AI server is not answering
+    steps:
+      - name: Ask the app
+        id: ask
+        run: |
+          # Three tries over about a minute and a half, so a short hiccup or a restart does not send an email.
+          up=no
+          for try in 1 2 3; do
+            code=$(curl -sS -m 55 -o answer.json -w '%{http_code}' "$URL" || true)
+            echo "Try $try: $code $(head -c 300 answer.json 2>/dev/null || true)"
+            if [ "$code" = 200 ]; then up=yes; break; fi
+            [ "$try" = 3 ] || sleep 40
+          done
+          echo "up=$up" >> "$GITHUB_OUTPUT"
+      - name: Report a change
+        env:
+          UP: ${{ steps.ask.outputs.up }}
+        run: |
+          # Only issues made by this check count: anybody can open one in a public repository.
+          open=$(gh issue list --state open --app github-actions --json number,title --jq 'map(select(.title == env.TITLE)) | .[0].number // empty')
+          if [ "$UP" = yes ]; then
+            if [ -n "$open" ]; then gh issue close "$open" --comment "The AI server is answering again."; fi
+            echo "All good."
+            exit 0
+          fi
+          if [ -n "$open" ]; then echo "Still not answering; already reported in issue $open."; exit 0; fi
+          gh issue create --title "$TITLE" --body "Translation, voice or listening has stopped working in the app. Please check that the Mac mini is switched on, awake and connected to the internet. This issue closes by itself when it works again."
+          echo "::error::The AI server is not answering. Please check the Mac mini."
+          exit 1

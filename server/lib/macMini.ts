@@ -194,4 +194,33 @@ export const askMacMini = async ({ conn, prompt, maxTokens }: { conn: { baseUrl:
   }
 }
 
+/**
+ * A real round trip through all three services, for the alert and the notice in the app. "Busy" (429)
+ * counts as working. It ignores the cooldown, so it also notices when a service has come back.
+ */
+export const checkMacMini = async (conn: { baseUrl: string; apiKey: string }) => {
+  const auth = { Authorization: `Bearer ${conn.apiKey}` }
+  const json = { 'Content-Type': 'application/json', ...auth }
+  const up = (r: { ok: boolean; status: number }) => r.ok || r.status === 429
+  const [chat, voice] = await Promise.all([
+    requestOnce(
+      `${conn.baseUrl}/chat/completions`,
+      { method: 'POST', headers: json, body: JSON.stringify({ model: macMiniModel(), messages: [{ role: 'user', content: 'Say OK' }], temperature: 0, max_tokens: 5, reasoning_effort: 'none' }) },
+      20_000,
+    ),
+    requestOnce(`${conn.baseUrl}/audio/speech`, { method: 'POST', headers: json, body: JSON.stringify({ input: 'Good morning.', voice: 'af_heart', speed: 1, response_format: 'mp3' }) }, 20_000),
+  ])
+  let listen = true // unknown when there is no audio to try it with
+  if (voice.ok) {
+    const form = new FormData()
+    form.append('file', new Blob([new Uint8Array(voice.buf)], { type: 'audio/mpeg' }), 'speech.mp3')
+    form.append('language', 'en')
+    form.append('response_format', 'json')
+    listen = up(await requestOnce(`${conn.baseUrl}/audio/transcriptions`, { method: 'POST', headers: auth, body: form }, 20_000))
+  }
+  if (chat.ok) noteMacMiniSuccess('llm')
+  if (voice.ok) noteMacMiniSuccess('tts')
+  return { translate: up(chat), voice: up(voice), listen }
+}
+
 export const macMiniModel = () => (process.env.MACMINI_MODEL ?? 'qwen3.5:9b').trim()

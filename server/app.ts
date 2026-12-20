@@ -20,6 +20,7 @@ import configRoutes from './routes/config.js'
 import geminiRoutes from './routes/gemini.js'
 import adminRoutes from './routes/admin.js'
 import subscriptionRoutes from './routes/subscriptions.js'
+import aiHealthRoutes from './routes/aiHealth.js'
 import languagesRoutes from './routes/languages.js'
 import modelRequestRoutes from './routes/modelRequest.js'
 import modelsRoutes from './routes/models.js'
@@ -78,6 +79,7 @@ app.use('/api/detect-text', detectTextRoutes)
 app.use('/api/case-form', caseFormRoutes)
 app.use('/api/live', liveSegmentsRoutes)
 app.use('/api/interview', interviewRoutes)
+app.use('/api/health/ai', aiHealthRoutes)
 
 const tryServeFrontend = () => {
   const enabled = (process.env.SERVE_FRONTEND ?? '').toLowerCase().trim()

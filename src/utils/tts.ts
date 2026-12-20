@@ -151,6 +151,22 @@ let playQueue: Promise<unknown> = Promise.resolve()
 const requests = new Set<AbortController>()
 let finishCurrent: (() => void) | null = null
 
+let speaking = false
+const speakingListeners = new Set<() => void>()
+const setSpeaking = (on: boolean) => {
+  if (speaking === on) return
+  speaking = on
+  speakingListeners.forEach((l) => l())
+}
+/** For useSyncExternalStore: whether the app's voice is playing. */
+export const isSpeaking = () => speaking
+export const onSpeakingChange = (listener: () => void) => {
+  speakingListeners.add(listener)
+  return () => {
+    speakingListeners.delete(listener)
+  }
+}
+
 const wordsOf = (s: string) => s.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean)
 
 /** What the voice said last, with the sentence it was translated from. `until` is Infinity while it speaks. */
@@ -277,12 +293,14 @@ export async function playServerTts({
       if (mine !== generation) return false
       const entry = { texts: [trimmed, sourceText], until: Infinity }
       spoken = [...spoken.slice(-2), entry]
+      setSpeaking(true)
       try {
         if (blob && (await playBlob(blob, volume))) return true
         if (mine !== generation) return false
         return await speakTts({ text: trimmed, lang, voiceUri: '', gender, rate, pitch, volume })
       } finally {
         entry.until = Date.now() + OWN_VOICE_MS
+        setSpeaking(false)
       }
     } finally {
       waiting--

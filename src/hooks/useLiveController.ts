@@ -201,6 +201,8 @@ export function useLiveController({
         .then((result) => {
           const rows = Object.entries(result.translations).map(([lang, t]) => ({ segment_id: id, target_lang: lang, text: t }))
           setTranslationsBySegmentId((prev) => ({ ...prev, [id]: rows }))
+          // It works again: an earlier message is out of date.
+          setError(null)
           return rows
         })
         .finally(() => {

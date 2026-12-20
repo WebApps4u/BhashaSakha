@@ -3,7 +3,7 @@ import { useEffect, useRef, type ReactNode } from 'react'
 import { cn } from '@/lib/utils'
 import { extractRisks } from '@/utils/risk'
 
-function HighlightedText({
+export function HighlightedText({
   text,
   enabled,
 }: {

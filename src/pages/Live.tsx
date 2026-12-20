@@ -1,18 +1,20 @@
-import { useMemo, useState } from 'react'
-import { Link, Navigate, useNavigate, useParams } from 'react-router-dom'
+import { useMemo, useState, useSyncExternalStore } from 'react'
+import { Navigate, useNavigate, useParams } from 'react-router-dom'
 import { useAuthStore } from '@/store/authStore'
 import { useSpeechCaptions } from '@/hooks/useSpeechCaptions'
 import { useLanguageDetector } from '@/hooks/useLanguageDetector'
+import { useServiceDown } from '@/hooks/useServiceStatus'
 import { getLanguageLabel } from '@/utils/languages'
-import LiveHeader, { type LiveMode } from '@/components/live/LiveHeader'
-import LiveCanvas from '@/components/live/LiveCanvas'
-import LiveFloatingControls from '@/components/live/LiveFloatingControls'
+import { isSpeaking, onSpeakingChange } from '@/utils/tts'
+import { liveStatus } from '@/lib/liveStatus'
+import { LiveLanguages, LiveOptions, type LiveMode } from '@/components/live/LiveHeader'
+import LiveLines from '@/components/live/LiveLines'
+import LiveControls from '@/components/live/LiveControls'
 import LiveShareModal from '@/components/live/LiveShareModal'
 import LiveSettingsModal from '@/components/live/LiveSettingsModal'
 import { useLiveController } from '@/hooks/useLiveController'
 import { useTranslation } from 'react-i18next'
 import { useSettingsStore } from '@/store/settingsStore'
-import { cn } from '@/lib/utils'
 import { DEFAULT_LIVE_PATH, getLiveSection, type LiveSection } from '@/lib/liveSections'
 
 export default function Live() {
@@ -45,10 +47,10 @@ function LiveWorkspace({ section }: { section: LiveSection }) {
 
   const [showSettings, setShowSettings] = useState(false)
   const [showShare, setShowShare] = useState(false)
+  const [busy, setBusy] = useState<'starting' | 'stopping' | null>(null)
 
   const isTranslateOn = mode === 'translate'
   const speechLang = useMemo(() => (sourceLang === 'auto' ? 'en-US' : sourceLang), [sourceLang])
-  const activeTarget = isTranslateOn ? targetLang : ''
 
   const live = useLiveController({
     userId: user?.id ?? null,
@@ -95,31 +97,22 @@ function LiveWorkspace({ section }: { section: LiveSection }) {
     },
   })
 
-  const orderedSegments = useMemo(() => live.segments.slice().sort((a, b) => a.seq - b.seq), [live.segments])
-  const leftLines = useMemo(() => orderedSegments.map((s) => ({ id: s.id, text: s.text })), [orderedSegments])
-  const rightLines = useMemo(() => {
-    return orderedSegments.map((s) => {
-      const rows = live.translationsBySegmentId[s.id] ?? []
-      const preferred = activeTarget ? rows.find((r) => r.target_lang === activeTarget) : null
-      const fallback = rows[0]
-      return { id: s.id, text: preferred?.text ?? fallback?.text ?? '' }
-    })
-  }, [activeTarget, orderedSegments, live.translationsBySegmentId])
+  const lines = useMemo(
+    () =>
+      live.segments
+        .slice()
+        .sort((a, b) => a.seq - b.seq)
+        .map((s) => {
+          const rows = live.translationsBySegmentId[s.id] ?? []
+          return { id: s.id, text: s.text, translation: (rows.find((r) => r.target_lang === targetLang) ?? rows[0])?.text ?? '' }
+        }),
+    [live.segments, live.translationsBySegmentId, targetLang],
+  )
 
-  const showRight = isTranslateOn
-  const languageChip = showRight ? `${getLanguageLabel(sourceLang)} ⇄ ${getLanguageLabel(targetLang)}` : getLanguageLabel(sourceLang)
-
-  const canStart = useMemo(() => isReady && !!user, [isReady, user])
   const editorHref = live.sessionId ? `/session/${live.sessionId}` : null
   const canShare = !!live.sessionId && privacy === 'shareable'
 
-  const primaryAction = async () => {
-    if (!isReady) return
-    if (!user) {
-      navigate('/login')
-      return
-    }
-
+  const toggleSpeech = async () => {
     if (speech.status === 'idle') {
       live.setError(null)
       setAutoDetectLockedLang(null)
@@ -143,6 +136,20 @@ function LiveWorkspace({ section }: { section: LiveSection }) {
     }
   }
 
+  const primaryAction = async () => {
+    if (!isReady || busy) return
+    if (!user) {
+      navigate('/login')
+      return
+    }
+    setBusy(speech.status === 'listening' ? 'stopping' : 'starting')
+    try {
+      await toggleSpeech()
+    } finally {
+      setBusy(null)
+    }
+  }
+
   const swap = () => {
     if (sourceLang === 'auto') return
     const a = sourceLang
@@ -156,71 +163,131 @@ function LiveWorkspace({ section }: { section: LiveSection }) {
     setTtsLang(a)
   }
 
-  const isListening = speech.status === 'listening' || detector.isDetecting
+  const speaking = useSyncExternalStore(onSpeakingChange, isSpeaking)
+  const down = useServiceDown(live.error)
+
+  const isListening = speech.status === 'listening'
+  const lastVoiceAt = speech.lastVoiceAt()
+  const statusKey = liveStatus({
+    signedIn: !isReady || !!user,
+    supported: speech.isSupported,
+    busy,
+    status: speech.status,
+    detecting: detector.isDetecting,
+    hearing: lastVoiceAt == null ? !!speech.interim : lastVoiceAt > 0 && performance.now() - lastVoiceAt < 600,
+    speaking,
+    writing: speech.isTranscribing(),
+    translating: Object.keys(live.translatingIds).length > 0,
+  })
+
+  // Before the first words the button is in the middle of the page; after that it stays at the bottom.
+  const hasConversation = isListening || speech.status === 'paused' || lines.length > 0
+  const problem = down ? null : (live.error ?? speech.error)
+
+  const controls = (
+    <LiveControls
+      status={speech.status}
+      statusKey={statusKey}
+      busy={busy != null || detector.isDetecting}
+      disabled={!isReady || (!!user && !speech.isSupported)}
+      floating={hasConversation}
+      onPrimary={() => void primaryAction()}
+      onPause={speech.pause}
+    />
+  )
+  const languages = (
+    <LiveLanguages
+      translate={isTranslateOn}
+      sourceLang={sourceLang}
+      // Choosing the other side's language means: turn it around.
+      onSourceLang={(v) => (v === targetLang ? swap() : setSourceLang(v))}
+      targetLang={targetLang}
+      onTargetLang={(v) => {
+        if (v === sourceLang) return swap()
+        setTargetLang(v)
+        setTargetLangs((prev) => [v, ...prev.filter((x) => x !== v)])
+        setTtsLang(v)
+      }}
+      onSwap={swap}
+    />
+  )
+  const options = (
+    <LiveOptions
+      mode={mode}
+      onMode={setMode}
+      privacy={privacy}
+      onPrivacy={setPrivacy}
+      voiceOn={ttsEnabled}
+      onVoice={setTtsEnabled}
+      canShare={canShare}
+      onOpenShare={() => setShowShare(true)}
+      editorHref={editorHref}
+      onSettings={() => setShowSettings(true)}
+    />
+  )
 
   return (
-    <div className="relative min-h-[calc(100vh-57px)] bg-white dark:bg-black overflow-hidden">
-      <div className={cn(
-        "transition-all duration-700 ease-in-out",
-        isListening ? "-translate-y-full opacity-0 h-0" : "translate-y-0 opacity-100"
-      )}>
-        <LiveHeader
-          mode={mode}
-          onMode={setMode}
-          section={section}
-          privacy={privacy}
-          onPrivacy={setPrivacy}
-          sourceLang={sourceLang}
-          onSourceLang={(v) => setSourceLang(v)}
-          targetLang={targetLang}
-          onTargetLang={(v) => {
-            setTargetLang(v)
-            setTargetLangs((prev) => [v, ...prev.filter((x) => x !== v)])
-            setTtsLang(v)
-            setMode('translate')
-          }}
-          onSwap={swap}
-          canShare={canShare}
-          onOpenShare={() => setShowShare(true)}
-          editorHref={editorHref}
-          isSignedIn={!!user}
-        />
-      </div>
-
-      {live.error || speech.error ? (
-        <div className="mx-auto max-w-6xl px-4 pt-4">
-          <div className="border border-red-100 bg-red-50/50 px-4 py-3 text-[10px] font-bold uppercase tracking-widest text-red-800 dark:border-red-900/30 dark:bg-red-900/10 dark:text-red-200">
-            {live.error ?? speech.error}
+    <div className="relative min-h-[calc(100dvh-70px)] bg-white dark:bg-black">
+      {down || problem ? (
+        <div className="mx-auto max-w-xl px-6 pt-6">
+          <div
+            role="alert"
+            className={
+              down
+                ? 'rounded-xl border border-amber-300 bg-amber-50 px-4 py-3 text-base text-amber-950 dark:border-amber-800 dark:bg-amber-950/40 dark:text-amber-100'
+                : 'rounded-xl border border-red-200 bg-red-50 px-4 py-3 text-base text-red-900 dark:border-red-900 dark:bg-red-950/40 dark:text-red-100'
+            }
+          >
+            {down ? (
+              <>
+                <div className="font-medium">{t('live.downTitle')}</div>
+                <div className="mt-0.5 text-sm">{t('live.downText')}</div>
+              </>
+            ) : (
+              problem
+            )}
           </div>
         </div>
       ) : null}
 
-      <div className={cn(
-        "transition-all duration-700 ease-in-out",
-        isListening ? "h-[85vh]" : "h-auto"
-      )}>
-        <LiveCanvas
-          showRight={showRight}
-          leftLines={leftLines}
-          interim={speech.interim}
-          rightLines={rightLines}
-          translatingIds={live.translatingIds}
-          footerLeft={user ? t('live.savedHint') : t('live.signInHintFooter')}
-          languageChip={languageChip}
-          ttsEnabled={ttsEnabled}
-          onToggleTts={() => setTtsEnabled(!ttsEnabled)}
-          highlightRisks={sessionMode === 'banking'}
-        />
-      </div>
-
-      <LiveFloatingControls
-        status={speech.status}
-        isDetecting={detector.isDetecting}
-        supportsSpeech={speech.isSupported}
-        onPrimary={() => void primaryAction()}
-        onPause={speech.pause}
-        onSettings={() => setShowSettings(true)}
-      />
+      {hasConversation ? (
+        <>
+          <div className="space-y-5 border-b border-neutral-200 px-6 py-5 dark:border-neutral-800">
+            {isListening ? (
+              <div className="text-center text-base font-medium text-neutral-700 dark:text-neutral-300">
+                {isTranslateOn ? `${sourceLang === 'auto' ? t('live.autoDetect') : getLanguageLabel(sourceLang)} → ${getLanguageLabel(targetLang)}` : getLanguageLabel(sourceLang)}
+              </div>
+            ) : (
+              <>
+                {languages}
+                {options}
+              </>
+            )}
+          </div>
+          <LiveLines
+            lines={lines}
+            interim={speech.interim}
+            showTranslation={isTranslateOn}
+            translatingIds={live.translatingIds}
+            highlightRisks={sessionMode === 'banking'}
+          />
+          {controls}
+        </>
+      ) : (
+        <div className="mx-auto flex max-w-2xl flex-col gap-9 px-6 py-10 sm:py-14">
+          <div className="text-center">
+            <h1 className="text-3xl font-medium tracking-tight text-black dark:text-white sm:text-4xl">
+              {section.id === 'general' ? t('live.simpleTitle') : t(`live.sections.${section.id}.title`, { defaultValue: section.title })}
+            </h1>
+            <p className="mt-2 text-base text-neutral-600 dark:text-neutral-400">
+              {section.id === 'general' ? t('live.simpleSubtitle') : t(`live.sections.${section.id}.description`, { defaultValue: section.description })}
+            </p>
+          </div>
+          {languages}
+          {controls}
+          {options}
+        </div>
+      )}
 
       <LiveShareModal open={showShare} shareUrl={live.shareUrl} onClose={() => setShowShare(false)} />
       <LiveSettingsModal
@@ -242,18 +309,6 @@ function LiveWorkspace({ section }: { section: LiveSection }) {
         onClose={() => setShowSettings(false)}
       />
 
-      {!canStart ? (
-        <div className="fixed inset-x-0 bottom-28 z-10">
-          <div className="mx-auto max-w-6xl px-4">
-            <div className="rounded-2xl border border-slate-200 bg-white px-4 py-3 text-sm text-slate-700 shadow-sm dark:border-white/10 dark:bg-white/5 dark:text-slate-200">
-              {t('live.signInToStart')}{' '}
-              <Link className="font-medium text-slate-900 underline dark:text-slate-50" to="/login">
-                {t('auth.goToLogin')}
-              </Link>
-            </div>
-          </div>
-        </div>
-      ) : null}
     </div>
   )
 }
