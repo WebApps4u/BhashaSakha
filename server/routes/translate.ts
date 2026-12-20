@@ -314,7 +314,8 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       'detected_language (BCP-47 like "en", "es", "hi") and translations (object mapping target language code -> translated text). ' +
       // Do not ask to keep anything "exactly as in the input": the model then returns the text untranslated.
       `Write each translation fully in its target language and script: ${targets.map((t) => `${t} = ${describeLang(t)}`).join('; ')}. ` +
-      'Do not leave anything out or change its meaning.'
+      'Do not leave anything out or change its meaning. ' +
+      'The text was written down by speech recognition, so a word may be misspelled as a similar-sounding one: translate what the speaker most likely said.'
 
     const promptText =
       prompt + '\n\nINPUT: ' + JSON.stringify({ text, targets }) + '\n\nOUTPUT JSON:'
@@ -328,6 +329,9 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
     // The Mac mini model usually gets weekdays wrong in Hindi, so those sentences go to the cloud model
     // first. When it is down or the user is over the limit, the check below decides if the Mac mini may answer.
     const weekdayRisk = targets.some((t) => baseLang(t) !== 'en') && mentionsWeekday(text)
+    // Spoken Hindi arrives with small spelling slips. The cloud model sees through them; the Mac mini model
+    // turned "open my account" into "close" and "fever" into "headache".
+    const hindiSource = /[\u0900-\u097F]/.test(text)
 
     const inputUnits = promptText.length
     let modelResult: Awaited<ReturnType<typeof runModelRequest>>
@@ -340,7 +344,7 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         unitCounts: { inputUnits, outputUnits: 0 },
         selfHostedOnly: !!overLimit,
         noSelfHosted: !macMiniSuits(text, targets, policy),
-        selfHostedLast: weekdayRisk,
+        selfHostedLast: weekdayRisk || hindiSource,
         acceptSelfHosted: (json) => targets.every((t) => keepsFacts(text, (json as any)?.translations?.[t], baseLang(t))),
         allowedModels: resolved.allowed,
       })
