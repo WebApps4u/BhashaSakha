@@ -11,6 +11,7 @@ import Models from '@/pages/Models'
 import AdminShell from '@/components/admin/AdminShell'
 import AdminHome from '@/pages/admin/AdminHome'
 import AdminUsers from '@/pages/admin/AdminUsers'
+import AdminLanguages from '@/pages/admin/AdminLanguages'
 import AdminSettings from '@/pages/admin/AdminSettings'
 import AdminFlags from '@/pages/admin/AdminFlags'
 import AdminLogs from '@/pages/admin/AdminLogs'
@@ -53,6 +54,7 @@ export default function App() {
           <Route path="ai/models" element={<AdminAIModels />} />
           <Route path="ai/routing" element={<AdminAIRouting />} />
           <Route path="ai/entitlements" element={<AdminAIEntitlements />} />
+          <Route path="languages" element={<AdminLanguages />} />
           <Route path="settings" element={<AdminSettings />} />
           <Route path="flags" element={<AdminFlags />} />
           <Route path="logs" element={<AdminLogs />} />

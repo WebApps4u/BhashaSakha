@@ -1,6 +1,6 @@
 import { useEffect, useMemo, useState, type ComponentType } from 'react'
 import { Link, Outlet, useLocation, useNavigate } from 'react-router-dom'
-import { LayoutDashboard, Users, Sliders, ToggleLeft, ScrollText, LogOut, CreditCard, BarChart3, Bot, Boxes, Route, KeyRound } from 'lucide-react'
+import { LayoutDashboard, Users, Sliders, ToggleLeft, ScrollText, LogOut, CreditCard, BarChart3, Bot, Boxes, Route, KeyRound, Languages } from 'lucide-react'
 import { supabase } from '@/lib/supabaseClient'
 import { cn } from '@/lib/utils'
 
@@ -146,6 +146,7 @@ export default function AdminShell() {
               <AdminNavLink to="/admin/ai/models" label="Models & routing" icon={Boxes} />
               <AdminNavLink to="/admin/ai/routing" label="Routing (advanced)" icon={Route} />
               <AdminNavLink to="/admin/ai/entitlements" label="Plan limits" icon={Bot} />
+              <AdminNavLink to="/admin/languages" label="Languages" icon={Languages} />
               <AdminNavLink to="/admin/settings" label="App settings" icon={Sliders} />
               <AdminNavLink to="/admin/flags" label="Feature toggles" icon={ToggleLeft} />
               <AdminNavLink to="/admin/logs" label="Audit logs" icon={ScrollText} />

@@ -559,6 +559,7 @@ export const runModelRequest = async ({
   generation = {},
   selfHostedOnly = false,
   noSelfHosted = false,
+  acceptSelfHosted,
   allowedModels,
 }: {
   supabase: SupabaseLike
@@ -571,6 +572,8 @@ export const runModelRequest = async ({
   selfHostedOnly?: boolean
   /** The self-hosted model is not accurate enough for this task: never use its answer, whatever the route says. */
   noSelfHosted?: boolean
+  /** Checks the self-hosted model's answer; when it returns false the next provider answers instead. */
+  acceptSelfHosted?: (json: unknown) => boolean
   /** Already loaded by the caller for this same request. */
   allowedModels?: AllowedModel[]
 }) => {
@@ -670,6 +673,11 @@ export const runModelRequest = async ({
         // A cut-off or non-JSON answer from the self-hosted model is a failure: let the fallback answer.
         if (selfHosted && result.ok && !extractJsonObject(result.content)) {
           lastError = { status: 502, code: 'self_hosted_bad_output' }
+          break
+        }
+        if (selfHosted && result.ok && acceptSelfHosted && !acceptSelfHosted(extractJsonObject(result.content))) {
+          noteMacMiniSuccess('llm')
+          lastError = { status: 502, code: 'self_hosted_failed_check' }
           break
         }
         if (result.ok) {

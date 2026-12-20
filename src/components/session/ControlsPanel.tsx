@@ -1,6 +1,7 @@
 import { Copy, FileText, Globe, Mic, Pause, Play, Square, Subtitles, UploadCloud } from 'lucide-react'
 import LevelBar from '@/components/session/LevelBar'
-import { LANGUAGES, getLanguageLabel } from '@/utils/languages'
+import { useLanguages } from '@/hooks/useLanguages'
+import { getLanguageLabel } from '@/utils/languages'
 import { useSpeechVoices } from '@/hooks/useSpeechVoices'
 import { useSettingsStore, type TtsGenderPreference } from '@/store/settingsStore'
 import { useTranslation } from 'react-i18next'
@@ -59,6 +60,7 @@ export default function ControlsPanel({
   onExportVtt: () => void
   onUploadVtt: () => void
 }) {
+  const languages = useLanguages(targetLangs)
   const { t } = useTranslation()
   const { voices } = useSpeechVoices()
   const ttsVoiceUri = useSettingsStore((s) => s.ttsVoiceUri)
@@ -146,7 +148,7 @@ export default function ControlsPanel({
           <div>
             <div className="text-xs font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 mb-3">Translate To</div>
             <div className="grid grid-cols-2 gap-y-2 gap-x-4">
-              {LANGUAGES.map((l) => {
+              {languages.map((l) => {
                 const checked = targetLangs.includes(l.code)
                 return (
                   <label key={l.code} className="inline-flex items-center gap-3 cursor-pointer group">

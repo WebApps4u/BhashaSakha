@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express'
 import crypto from 'crypto'
 import { createClient } from '@supabase/supabase-js'
+import { getLanguagePolicy, usesMacMini } from '../lib/languagePolicy.js'
 import { getMacMiniConnection, macMiniVoiceFor, synthMacMini } from '../lib/macMini.js'
 
 const router = Router()
@@ -439,6 +440,7 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
     const macMiniVoice = macMiniVoiceFor({ text: trimmed, lang, gender, requestedVoice })
     const tryMacMini = async () => {
       if (!macMiniVoice) return false
+      if (!usesMacMini(await getLanguagePolicy(getSupabaseServiceRoleKey() ? adminClient() : null), lang)) return false
       const key = sha256Hex(JSON.stringify({ ...baseKey, s: '', provider: 'macmini', voice: macMiniVoice }))
       const hit = cacheGet(key) ?? (await storageTryGet({ cacheKey: key, lang, contentType: 'audio/mpeg' }))
       let audio = hit ? { buf: hit.buf, contentType: hit.contentType } : null

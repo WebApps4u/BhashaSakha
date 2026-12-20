@@ -20,6 +20,7 @@ import configRoutes from './routes/config.js'
 import geminiRoutes from './routes/gemini.js'
 import adminRoutes from './routes/admin.js'
 import subscriptionRoutes from './routes/subscriptions.js'
+import languagesRoutes from './routes/languages.js'
 import modelRequestRoutes from './routes/modelRequest.js'
 import modelsRoutes from './routes/models.js'
 import ttsRoutes from './routes/tts.js'
@@ -71,6 +72,7 @@ app.use('/api/model-request', modelRequestRoutes)
 app.use('/api/models', modelsRoutes)
 app.use('/api/tts', ttsRoutes)
 app.use('/api/stt', sttRoutes)
+app.use('/api/languages', languagesRoutes)
 app.use('/api/detect', detectRoutes)
 app.use('/api/detect-text', detectTextRoutes)
 app.use('/api/case-form', caseFormRoutes)

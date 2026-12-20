@@ -1,6 +1,8 @@
 import { Router, type Request, type Response } from 'express'
 import { createClient } from '@supabase/supabase-js'
 import { resolveRequestedModelId, runModelRequest } from '../lib/aiModelLayer.js'
+import { baseLang, getLanguagePolicy, usesMacMini, type LanguagePolicy } from '../lib/languagePolicy.js'
+import { keepsFacts, mentionsWeekday } from '../lib/translationCheck.js'
 
 type TranslateRequestBody = {
   text?: unknown
@@ -21,25 +23,13 @@ const getSupabaseServiceRoleKey = () => process.env.SUPABASE_SERVICE_ROLE_KEY ??
 const MAX_TARGETS_ABSOLUTE = 20
 const MAX_TEXT_ABSOLUTE = 20000
 
-// Languages the Mac mini model (qwen3.5:9b) may translate INTO. In tests with days, dates and amounts it was
-// right for these, but swapped weekdays in Hindi, Tamil, Bengali, Punjabi and Malayalam ("Wednesday" became
-// "Tuesday") and got an amount wrong in Urdu, whatever the prompt said. A wrong day or amount is worse than a
-// "limit reached" message, so every other language is answered by the cloud model only.
-// Retest before adding a language or changing the model. Override with MACMINI_TRANSLATE_LANGS (comma separated).
-const MAC_MINI_LANGS = new Set(
-  (process.env.MACMINI_TRANSLATE_LANGS ?? 'en,es,fr')
-    .split(',')
-    .map((l) => l.trim().toLowerCase())
-    .filter(Boolean),
-)
 // Beyond this much output the Mac mini is too slow for a live conversation.
 const MAC_MINI_MAX_OUTPUT = 600
-const baseLang = (code: string) => code.toLowerCase().split('-')[0]
 // It reads Latin and Devanagari text well; from Tamil it turned "Wednesday, not Thursday" into "Wednesday or Thursday".
 const MAC_MINI_READS = /^[\u0000-\u024F\u0900-\u097F\u2000-\u206F\u20A0-\u20CF]*$/
-const macMiniSuits = (text: string, targets: string[]) =>
+const macMiniSuits = (text: string, targets: string[], policy: LanguagePolicy) =>
   MAC_MINI_READS.test(text) &&
-  targets.every((t) => MAC_MINI_LANGS.has(baseLang(t))) && text.length * targets.length <= MAC_MINI_MAX_OUTPUT
+  targets.every((t) => usesMacMini(policy, t)) && text.length * targets.length <= MAC_MINI_MAX_OUTPUT
 
 const SCRIPT_NOTES: Record<string, string> = { pa: ' in Gurmukhi script', ur: ' in Urdu (Nastaliq) script' }
 const languageNames = new Intl.DisplayNames(['en'], { type: 'language' })
@@ -333,7 +323,10 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       return
     }
 
-    const resolved = await resolving
+    const [resolved, policy] = await Promise.all([resolving, getLanguagePolicy(supabaseAdmin as any)])
+    // The Mac mini model usually gets weekdays wrong in Hindi, so those sentences go straight to the cloud
+    // model. Someone over the limit has no cloud model left: there the check below decides.
+    const weekdayRisk = !overLimit && targets.some((t) => baseLang(t) !== 'en') && mentionsWeekday(text)
 
     const inputUnits = promptText.length
     let modelResult: Awaited<ReturnType<typeof runModelRequest>>
@@ -345,7 +338,8 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         promptText,
         unitCounts: { inputUnits, outputUnits: 0 },
         selfHostedOnly: !!overLimit,
-        noSelfHosted: !macMiniSuits(text, targets),
+        noSelfHosted: weekdayRisk || !macMiniSuits(text, targets, policy),
+        acceptSelfHosted: (json) => targets.every((t) => keepsFacts(text, (json as any)?.translations?.[t], baseLang(t))),
         allowedModels: resolved.allowed,
       })
     } catch (err) {

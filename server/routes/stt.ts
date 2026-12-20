@@ -1,6 +1,7 @@
 import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer'
 import { createClient } from '@supabase/supabase-js'
+import { getLanguagePolicy, usesMacMini } from '../lib/languagePolicy.js'
 import { getMacMiniConnection, macMiniAvailable, transcribeMacMini } from '../lib/macMini.js'
 
 // Speech to text: the Mac mini first, Gemini for a clip the Mac mini could not handle.
@@ -136,7 +137,9 @@ router.post('/', requireUser, receive, async (req: Request, res: Response): Prom
     const rawLang = String((req.body as any)?.lang ?? '').trim()
     const language = /^[a-z]{2,3}(-[a-z0-9]+)*$/i.test(rawLang) ? rawLang.toLowerCase().split('-')[0] : ''
 
-    const conn = await getMacMiniConnection(serviceClient())
+    const supabase = serviceClient()
+    const allowed = !language || usesMacMini(await getLanguagePolicy(supabase), language)
+    const conn = allowed ? await getMacMiniConnection(supabase) : null
     const startedAt = Date.now()
     const own = conn ? await transcribeMacMini({ conn, audio: file.buffer, mimeType: file.mimetype, language }) : null
     res.setHeader('Server-Timing', `macmini;dur=${Date.now() - startedAt}`)

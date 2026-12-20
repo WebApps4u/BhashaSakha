@@ -1,7 +1,8 @@
 import { useEffect } from 'react'
 import { Link } from 'react-router-dom'
 import { Volume2, X } from 'lucide-react'
-import { LANGUAGES, getLanguageLabel } from '@/utils/languages'
+import { useLanguages } from '@/hooks/useLanguages'
+import { getLanguageLabel } from '@/utils/languages'
 import { useTranslation } from 'react-i18next'
 import { UI_LOCALES, type UiLocale } from '@/lib/i18n'
 import { useSettingsStore, type TtsGenderPreference } from '@/store/settingsStore'
@@ -39,6 +40,7 @@ export default function LiveSettingsModal({
   editorHref: string | null
   onClose: () => void
 }) {
+  const languages = useLanguages([targetLang, ...targetLangs])
   const { t } = useTranslation()
   const uiLocale = useSettingsStore((s) => s.uiLocale)
   const setUiLocale = useSettingsStore((s) => s.setUiLocale)
@@ -133,7 +135,7 @@ export default function LiveSettingsModal({
               onChange={(e) => onTargetLang(e.target.value)}
               className="minimal-input text-black dark:text-white"
             >
-              {LANGUAGES.map((l) => (
+              {languages.map((l) => (
                 <option key={l.code} value={l.code}>
                   {l.label}
                 </option>
@@ -144,7 +146,7 @@ export default function LiveSettingsModal({
           <div className="md:col-span-2">
             <div className="text-xs font-bold uppercase tracking-wider text-neutral-500 dark:text-neutral-400 mb-4">{t('settings.translateToMulti')}</div>
             <div className="grid grid-cols-2 gap-x-4 gap-y-2">
-              {LANGUAGES.map((l) => {
+              {languages.map((l) => {
                 const checked = targetLangs.includes(l.code)
                 return (
                   <label key={l.code} className="inline-flex items-center gap-3 text-sm text-black dark:text-white cursor-pointer group">

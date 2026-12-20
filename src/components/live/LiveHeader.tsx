@@ -1,6 +1,6 @@
 import { ArrowLeftRight, Share2, ExternalLink } from 'lucide-react'
 import { Link } from 'react-router-dom'
-import { LANGUAGES } from '@/utils/languages'
+import { useLanguages } from '@/hooks/useLanguages'
 import { useTranslation } from 'react-i18next'
 import { cn } from '@/lib/utils'
 import type { LiveSection } from '@/lib/liveSections'
@@ -16,6 +16,7 @@ function LangSelect({
   onChange: (value: string) => void
   allowAuto?: boolean
 }) {
+  const languages = useLanguages([value])
   return (
     <div className="relative">
       <select
@@ -24,7 +25,7 @@ function LangSelect({
         className="w-full appearance-none border-b border-neutral-300 bg-transparent py-2 pr-8 text-center text-xl font-light text-black outline-none transition-colors hover:border-black focus:border-black dark:border-neutral-700 dark:text-white dark:hover:border-white dark:focus:border-white"
       >
         {allowAuto ? <option value="auto">Auto-detect</option> : null}
-        {LANGUAGES.map((l) => (
+        {languages.map((l) => (
           <option key={l.code} value={l.code}>
             {l.label}
           </option>

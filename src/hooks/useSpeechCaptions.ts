@@ -1,5 +1,6 @@
 import { useEffect, useRef, useState } from 'react'
 import { useBrowserCaptions, type SpeechStatus } from '@/hooks/useBrowserCaptions'
+import { loadLanguageSettings } from '@/hooks/useLanguages'
 import { serverSpeechReady, useServerCaptions } from '@/hooks/useServerCaptions'
 
 export type { SpeechStatus }
@@ -7,8 +8,11 @@ export type { SpeechStatus }
 type Engine = 'server' | 'browser'
 
 // The server's speech model is strong in English and Hindi; the browser recognizer knows the other languages better.
-const SERVER_LANGS = new Set(['', 'en', 'hi'])
-const serverSpeaks = (lang: string) => SERVER_LANGS.has(lang.trim().toLowerCase().split('-')[0])
+const SERVER_LANGS = new Set(['en', 'hi'])
+const serverSpeaks = async (lang: string) => {
+  const base = lang.trim().toLowerCase().split('-')[0]
+  return !base || (SERVER_LANGS.has(base) && (await loadLanguageSettings()).ownServer.includes(base))
+}
 
 /**
  * Speech to text for the whole app. The speech server is the main engine; the browser's own
@@ -77,7 +81,7 @@ export function useSpeechCaptions({
     if (!enabled) return
     const wanted = (overrideLang || lang || '').trim() || 'en-US'
     langRef.current = wanted
-    const useServer = (detect || serverSpeaks(wanted)) && (await serverSpeechReady())
+    const useServer = (detect || (await serverSpeaks(wanted))) && (await serverSpeechReady())
     if (useServer) {
       if (serverRef.current.status !== 'idle') await serverRef.current.stop()
       setEngine('server')
@@ -103,7 +107,7 @@ export function useSpeechCaptions({
     const wanted = (overrideLang || lang || '').trim() || 'en-US'
     langRef.current = wanted
     if (engineRef.current === 'browser') return browserRef.current.restart(wanted)
-    if (serverSpeaks(wanted) || !browserRef.current.isSupported) serverRef.current.setLang(wanted)
+    if ((await serverSpeaks(wanted)) || !browserRef.current.isSupported) serverRef.current.setLang(wanted)
     else await switchToBrowser()
   }
 
