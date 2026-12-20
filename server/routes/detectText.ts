@@ -1,10 +1,12 @@
 import { Router, type Request, type Response } from 'express'
 import { createClient } from '@supabase/supabase-js'
+import { askMacMini, getMacMiniConnection } from '../lib/macMini.js'
 
 const router = Router()
 
 const getSupabaseUrl = () => process.env.SUPABASE_URL ?? process.env.VITE_SUPABASE_URL ?? ''
 const getSupabaseAnonKey = () => process.env.SUPABASE_ANON_KEY ?? process.env.VITE_SUPABASE_ANON_KEY ?? ''
+const getSupabaseServiceRoleKey = () => (process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim()
 const getGeminiApiKey = () => (process.env.GEMINI_API_KEY ?? process.env.GOOGLE_API_KEY ?? '').trim()
 
 type GeminiModelListCache = {
@@ -89,9 +91,7 @@ const pickGeminiGenerateContentModel = async (apiKey: string) => {
   return candidates[0] ?? null
 }
 
-const detectTextLanguageWithGemini = async (apiKey: string, text: string) => {
-
-  const prompt = `Detect the primary spoken language of the following transcript text.
+const buildPrompt = (text: string) => `Detect the primary spoken language of the following transcript text.
 
 The text may be romanized (e.g. Hindi written in Latin letters, sometimes called Hinglish). Focus on the underlying spoken language.
 
@@ -104,6 +104,19 @@ Rules:
 
 Text:
 """${text}"""`
+
+/** The Mac mini first; null when it is unavailable or its answer is not a language code. */
+const detectWithMacMini = async (text: string) => {
+  const url = getSupabaseUrl()
+  const key = getSupabaseServiceRoleKey()
+  const conn = await getMacMiniConnection(url && key ? createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } }) : null)
+  if (!conn) return null
+  const answer = await askMacMini({ conn, prompt: buildPrompt(text.slice(0, 1500)), maxTokens: 12 })
+  return answer && /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(answer) ? answer : null
+}
+
+const detectTextLanguageWithGemini = async (apiKey: string, text: string) => {
+  const prompt = buildPrompt(text)
 
   const modelName = await pickGeminiGenerateContentModel(apiKey)
   if (!modelName) throw new Error('Gemini: no available models for generateContent')
@@ -163,15 +176,21 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       return
     }
 
-    const apiKey = getGeminiApiKey()
-    if (!apiKey) {
-      res.status(500).json({ success: false, error: 'API key missing on server' })
-      return
-    }
-
     const text = String((req.body as any)?.text ?? '').trim()
     if (!text) {
       res.status(400).json({ success: false, error: 'Missing text' })
+      return
+    }
+
+    const own = await detectWithMacMini(text)
+    if (own) {
+      res.status(200).json({ success: true, language: own })
+      return
+    }
+
+    const apiKey = getGeminiApiKey()
+    if (!apiKey) {
+      res.status(500).json({ success: false, error: 'API key missing on server' })
       return
     }
 

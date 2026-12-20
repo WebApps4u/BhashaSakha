@@ -18,7 +18,7 @@ const MAX_ANSWER_MS = 5 * 60 * 1000
 const countWords = (s: string) => (s.trim() ? s.trim().split(/\s+/).length : 0)
 
 /**
- * Captures one spoken answer at a time on top of the browser speech recognizer:
+ * Captures one spoken answer at a time on top of speech-to-text:
  * aggregates phrases, measures response latency and pauses, and detects when the candidate has finished.
  */
 export function useAnswerCapture({
@@ -38,8 +38,7 @@ export function useAnswerCapture({
   const onAutoSubmitRef = useRef(onAutoSubmit)
   onAutoSubmitRef.current = onAutoSubmit
 
-  const markActivity = () => {
-    const now = performance.now()
+  const markActivity = (now = performance.now()) => {
     const t = timing.current
     if (!t.firstSpeechAt) t.firstSpeechAt = now
     else t.longestPauseMs = Math.max(t.longestPauseMs, now - t.lastActivityAt)
@@ -54,14 +53,15 @@ export function useAnswerCapture({
       if (!activeRef.current) return
       partsRef.current.push(text)
       setFinalText(partsRef.current.join(' '))
-      markActivity()
+      // The speech server reports voice directly; its words arrive a moment after they were spoken.
+      if (speechRef.current.lastVoiceAt() == null) markActivity()
     },
   })
   const speechRef = useRef(speech)
   speechRef.current = speech
 
   useEffect(() => {
-    if (activeRef.current && speech.interim) markActivity()
+    if (activeRef.current && speech.interim && speechRef.current.lastVoiceAt() == null) markActivity()
   }, [speech.interim])
 
   useEffect(() => {
@@ -70,13 +70,15 @@ export function useAnswerCapture({
       const s = speechRef.current
       if (s.status !== 'listening') return
       const t = timing.current
+      const voiceAt = s.lastVoiceAt()
+      if (voiceAt && voiceAt > Math.max(t.questionEndAt, t.lastActivityAt)) markActivity(voiceAt)
       const now = performance.now()
       const answering = t.firstSpeechAt ? now - t.firstSpeechAt : 0
       if (t.firstSpeechAt && (answering >= MAX_ANSWER_MS || (interruptAfterMs != null && answering >= interruptAfterMs))) {
         onAutoSubmitRef.current('interrupt')
         return
       }
-      if (!autoDetect || !t.firstSpeechAt) return
+      if (!autoDetect || !t.firstSpeechAt || s.isTranscribing()) return
       const words = countWords(`${partsRef.current.join(' ')} ${s.interim}`)
       const silence = now - t.lastActivityAt
       if (words >= MIN_WORDS_FOR_AUTO && silence >= SILENCE_SUBMIT_MS) {

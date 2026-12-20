@@ -124,7 +124,7 @@ function LiveWorkspace({ section }: { section: LiveSection }) {
       live.setError(null)
       setAutoDetectLockedLang(null)
       if (sourceLang === 'auto') {
-        await speech.start('en-IN')
+        await speech.start('en-IN', { detect: true })
       } else {
         await speech.start()
       }

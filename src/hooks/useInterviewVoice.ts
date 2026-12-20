@@ -10,7 +10,7 @@ const readingMs = (text: string) => Math.min(12_000, 900 + text.split(/\s+/).len
 
 /**
  * Plays interviewer lines in each panelist's own voice and resolves when the line has finished.
- * Server TTS (per-panelist Gemini voice) first; the browser's speech synthesis as fallback.
+ * Server TTS (a distinct voice per panelist) first; the browser's speech synthesis as fallback.
  */
 export function useInterviewVoice({ onEvent }: { onEvent?: (type: string, detail?: string) => void } = {}) {
   const onEventRef = useRef(onEvent)

@@ -1,4 +1,5 @@
 import { decryptSecret } from './cryptoVault.js'
+import { isMacMiniProvider, macMiniAvailable, noteMacMiniFailure, noteMacMiniSuccess } from './macMini.js'
 
 type SupabaseLike = {
   from: (table: string) => any
@@ -74,6 +75,14 @@ type RoutingPolicy = {
 }
 
 type RouteAttempt = { providerKey: string }
+
+const PROVIDER_TIMEOUT_MS = 35_000
+// The hosting plan ends a request after 60 s, so all attempts together must finish before that.
+const REQUEST_BUDGET_MS = 54_000
+// The self-hosted model must answer quickly or hand over while the fallback still has time to run.
+const SELF_HOSTED_TIMEOUT_MS = 12_000
+const SELF_HOSTED_LONG_TIMEOUT_MS = 25_000
+const SELF_HOSTED_MAX_TOKENS = 3000
 
 const nowIso = () => new Date().toISOString()
 
@@ -358,12 +367,14 @@ const callGeminiGenerateContent = async ({
   model,
   promptText,
   generation,
+  timeoutMs = PROVIDER_TIMEOUT_MS,
 }: {
   baseUrl: string
   apiKey: string
   model: string
   promptText: string
   generation: ModelGenerationOptions
+  timeoutMs?: number
 }) => {
   const normalizedBase = baseUrl.replace(/\/$/, '')
   const temperature = generation.temperature ?? 0
@@ -398,7 +409,7 @@ const callGeminiGenerateContent = async ({
         },
         body: bodyFor(apiVersion, useModel),
       },
-      35_000,
+      timeoutMs,
     )
     const content = parseGeminiText(text)
     return { status: resp.status, ok: resp.ok, raw: text, content }
@@ -442,12 +453,16 @@ const callOpenAiChatCompletions = async ({
   model,
   promptText,
   generation,
+  selfHosted = false,
+  timeoutMs = PROVIDER_TIMEOUT_MS,
 }: {
   baseUrl: string
   apiKey: string
   model: string
   promptText: string
   generation: ModelGenerationOptions
+  selfHosted?: boolean
+  timeoutMs?: number
 }) => {
   const url = `${baseUrl.replace(/\/$/, '')}/chat/completions`
   const { resp, text } = await fetchWithTimeout(
@@ -463,17 +478,29 @@ const callOpenAiChatCompletions = async ({
         messages: [{ role: 'user', content: promptText }],
         temperature: generation.temperature ?? 0,
         response_format: { type: 'json_object' },
+        // The self-hosted model "thinks" for a long time unless told not to.
+        ...(selfHosted ? { reasoning_effort: 'none', max_tokens: SELF_HOSTED_MAX_TOKENS } : {}),
       }),
     },
-    35_000,
+    timeoutMs,
   )
   const content = parseOpenAiLikeText(text)
   return { status: resp.status, ok: resp.ok, raw: text, content }
 }
 
+const hostOf = (url: string | null | undefined) => {
+  try {
+    return new URL(url || 'https://api.openai.com').hostname
+  } catch {
+    return ''
+  }
+}
+
 const envKeyForProvider = (provider: Provider) => {
   if (provider.auth_type === 'google') return (process.env.GOOGLE_API_KEY ?? '').trim()
-  if (provider.auth_type === 'bearer') return (process.env.OPENAI_API_KEY ?? '').trim()
+  // Each key belongs to one service; never send the OpenAI key to another OpenAI-compatible host.
+  if (isMacMiniProvider(provider)) return (process.env.MACMINI_API_KEY ?? '').trim()
+  if (provider.auth_type === 'bearer' && /(^|\.)openai\.com$/i.test(hostOf(provider.base_url))) return (process.env.OPENAI_API_KEY ?? '').trim()
   return ''
 }
 
@@ -522,6 +549,7 @@ export const runModelRequest = async ({
   promptText,
   unitCounts,
   generation = {},
+  selfHostedOnly = false,
 }: {
   supabase: SupabaseLike
   userId: string
@@ -529,12 +557,16 @@ export const runModelRequest = async ({
   promptText: string
   unitCounts: { inputUnits: number; outputUnits: number }
   generation?: ModelGenerationOptions
+  /** The plan's limit for paid providers is used up: only the free self-hosted model may answer. */
+  selfHostedOnly?: boolean
 }) => {
   const requestedModel = await resolveModelRow(supabase, requestedModelId)
   const policyRow = await resolveRoutingPolicy(supabase, requestedModel.id)
   const policy = (policyRow.policy ?? {}) as RoutingPolicy
 
   const allowed = await getAllowedModelsForUser(supabase, userId)
+  // The self-hosted model is free and unmetered, so "not in this plan" has to be checked up front.
+  if (!allowed.some((m) => m.model_id === requestedModelId)) throw new Error('model_not_allowed')
   const remaining = allowed.find((m) => m.model_id === requestedModelId)?.remaining_requests
   let effectiveModelId = requestedModelId
   let downgraded = false
@@ -551,6 +583,11 @@ export const runModelRequest = async ({
   const effectivePolicyRow = effectiveModelId === requestedModelId ? policyRow : await resolveRoutingPolicy(supabase, effectiveModel.id)
   const effectivePolicy = (effectivePolicyRow.policy ?? {}) as RoutingPolicy
 
+  const effectiveRemaining = allowed.find((m) => m.model_id === effectiveModelId)?.remaining_requests
+  const paidBlocked = selfHostedOnly || (typeof effectiveRemaining === 'number' && effectiveRemaining <= 0)
+  const startedAt = Date.now()
+  const timeLeft = () => REQUEST_BUDGET_MS - (Date.now() - startedAt)
+
   const attempts = buildAttemptsFromPolicy(effectivePolicy)
   if (!attempts.length) throw new Error('Routing policy has no providers')
 
@@ -564,6 +601,7 @@ export const runModelRequest = async ({
   let usedFallback = false
   let lastError: { status?: number; code: string; details?: string } | null = null
   const missingKeyProviders: string[] = []
+  let skippedPaid = false
 
   for (let i = 0; i < prioritizedAttempts.length; i++) {
     const attempt = prioritizedAttempts[i]
@@ -574,6 +612,21 @@ export const runModelRequest = async ({
         continue
       }
       const provider = await resolveProviderByKey(supabase, attempt.providerKey)
+      const selfHosted = isMacMiniProvider(provider)
+      if (paidBlocked && !selfHosted) {
+        skippedPaid = true
+        continue
+      }
+      if (selfHosted && !macMiniAvailable('llm')) {
+        lastError = { status: 503, code: 'self_hosted_unavailable' }
+        continue
+      }
+      if (timeLeft() < 3_000) {
+        lastError = lastError ?? { status: 504, code: 'timeout' }
+        break
+      }
+      const longTask = (generation.thinkingBudget ?? 0) > 0
+      const timeoutMs = Math.min(selfHosted ? (longTask ? SELF_HOSTED_LONG_TIMEOUT_MS : SELF_HOSTED_TIMEOUT_MS) : PROVIDER_TIMEOUT_MS, timeLeft())
       const mapping = await resolveProviderModelName(supabase, effectiveModel.id, provider.id)
       if (!mapping) throw new Error('Model not mapped to provider')
       const candidates = await providerKeyCandidates(supabase, provider)
@@ -589,14 +642,25 @@ export const runModelRequest = async ({
         const candidate = candidates[k]
         const result =
           provider.auth_type === 'google'
-            ? await callGeminiGenerateContent({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText, generation })
-            : await callOpenAiChatCompletions({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText, generation })
+            ? await callGeminiGenerateContent({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText, generation, timeoutMs })
+            : await callOpenAiChatCompletions({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText, generation, selfHosted, timeoutMs }).catch((err) => {
+                if (!selfHosted) throw err
+                return { status: 0, ok: false, raw: 'timeout', content: '' }
+              })
+        // A cut-off or non-JSON answer from the self-hosted model is a failure: let the fallback answer.
+        if (selfHosted && result.ok && !extractJsonObject(result.content)) {
+          lastError = { status: 502, code: 'self_hosted_bad_output' }
+          break
+        }
         if (result.ok) {
           pkey = candidate.pkey
           callResult = result
           if (k > 0) usedFallback = true
+          if (selfHosted) noteMacMiniSuccess('llm')
           break
         }
+        // A slow long task says nothing about the health of short ones, so it does not trip the cooldown.
+        if (selfHosted && !(result.status === 0 && longTask)) noteMacMiniFailure('llm', result.status)
         lastError = { status: result.status, code: `provider_http_${result.status}`, details: result.raw.slice(0, 1200) }
         if (candidate.pkey) await supabase.from('ai_provider_keys').update({ last_error_at: nowIso() }).eq('id', candidate.pkey.id)
         const cooldown = KEY_FAILOVER_COOLDOWN_MS[result.status]
@@ -605,6 +669,7 @@ export const runModelRequest = async ({
       }
 
       if (!callResult) {
+        if (selfHosted) continue
         if (lastError?.status && isRetryableStatus(lastError.status)) continue
         break
       }
@@ -618,11 +683,13 @@ export const runModelRequest = async ({
       const { error: meterErr } = await supabase.rpc('ai_meter_model_request', {
         uid: userId,
         model_pk: effectiveModel.id,
-        input_units: unitCounts.inputUnits,
-        output_units: outputUnits,
-        request_inc: 1,
+        // Answers from the owner's own machine do not use up the user's monthly allowance.
+        input_units: selfHosted ? 0 : unitCounts.inputUnits,
+        output_units: selfHosted ? 0 : outputUnits,
+        request_inc: selfHosted ? 0 : 1,
       })
-      if (meterErr) {
+      // At zero cost a "quota exceeded" answer only means the paid allowance is already spent.
+      if (meterErr && !(selfHosted && (meterErr.message ?? '').includes('quota_exceeded'))) {
         if ((meterErr.message ?? '').includes('quota_exceeded')) throw new Error('quota_exceeded')
         if ((meterErr.message ?? '').includes('model_not_allowed')) throw new Error('model_not_allowed')
         throw new Error(meterErr.message || 'meter_failed')
@@ -646,6 +713,7 @@ export const runModelRequest = async ({
         requested_model_id: requestedModelId,
         used_model_id: effectiveModelId,
         provider_key: provider.key,
+        self_hosted: selfHosted,
         used_fallback: usedFallback,
         downgraded,
         output_text: callResult.content,
@@ -682,6 +750,23 @@ export const runModelRequest = async ({
   if (!lastError && missingKeyProviders.length) {
     const uniq = Array.from(new Set(missingKeyProviders))
     throw new Error(`No active API key configured for provider(s): ${uniq.join(', ')}`)
+  }
+
+  if (skippedPaid) {
+    await supabase.from('ai_usage_events').insert({
+      user_id: userId,
+      model_pk_requested: requestedModel.id,
+      model_pk_used: effectiveModel.id,
+      provider_id_used: null,
+      provider_key_id_used: null,
+      used_fallback: usedFallback,
+      downgraded,
+      status: 'rejected_limit',
+      error_code: 'quota_exceeded',
+      input_units: unitCounts.inputUnits,
+      output_units: unitCounts.outputUnits,
+    })
+    throw new Error('quota_exceeded')
   }
 
   await supabase.from('ai_usage_events').insert({
@@ -827,7 +912,7 @@ export const probeProviderModel = async ({
           {
             method: 'POST',
             headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${key.apiKey}` },
-            body: JSON.stringify({ model: modelName, messages: [{ role: 'user', content: prompt }], temperature: 0, response_format: { type: 'json_object' } }),
+            body: JSON.stringify({ model: modelName, messages: [{ role: 'user', content: prompt }], temperature: 0, response_format: { type: 'json_object' }, ...(isMacMiniProvider(provider) ? { reasoning_effort: 'none', max_tokens: 100 } : {}) }),
           },
           35_000,
         )

@@ -28,6 +28,7 @@ import detectTextRoutes from './routes/detectText.js'
 import caseFormRoutes from './routes/caseForm.js'
 import liveSegmentsRoutes from './routes/liveSegments.js'
 import interviewRoutes from './routes/interview.js'
+import sttRoutes from './routes/stt.js'
 
 // load env
 dotenv.config()
@@ -69,6 +70,7 @@ app.use('/api/subscriptions', subscriptionRoutes)
 app.use('/api/model-request', modelRequestRoutes)
 app.use('/api/models', modelsRoutes)
 app.use('/api/tts', ttsRoutes)
+app.use('/api/stt', sttRoutes)
 app.use('/api/detect', detectRoutes)
 app.use('/api/detect-text', detectTextRoutes)
 app.use('/api/case-form', caseFormRoutes)

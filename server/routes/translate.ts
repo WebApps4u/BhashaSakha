@@ -221,6 +221,21 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       }
     }
 
+    // Set when the plan's monthly allowance is used up: the free Mac mini model may still answer.
+    let overLimit: { body: Record<string, unknown>; message: string } | null = null
+    const recordRejected = async (message: string) => {
+      await supabaseAdmin?.from('translation_requests').insert({
+        user_id: v.userId,
+        month,
+        source_lang: null,
+        target_langs: targets,
+        source_chars: sourceChars,
+        output_chars: 0,
+        status: 'rejected_limit',
+        error_message: message,
+      })
+    }
+
     if (supabaseAdmin && v.userId) {
       const ent = await getEntitlement(supabaseAdmin, v.userId)
       const requestLimit = ent.requestLimit
@@ -250,31 +265,23 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       const requestBlocked = requestLimit > 0 && requestsUsed + 1 > requestLimit
       const charBlocked = charLimit > 0 && charsUsed + sourceChars > charLimit
       if (requestBlocked || charBlocked) {
-        await supabaseAdmin.from('translation_requests').insert({
-          user_id: v.userId,
-          month,
-          source_lang: null,
-          target_langs: targets,
-          source_chars: sourceChars,
-          output_chars: 0,
-          status: 'rejected_limit',
-          error_message: requestBlocked ? 'Monthly request limit exceeded' : 'Monthly character limit exceeded',
-        })
-        res.status(429).json({
-          success: false,
-          error: 'Monthly limit reached',
-          code: 'quota_exceeded',
-          month,
-          plan: {
-            ...ent.plan,
+        overLimit = {
+          message: requestBlocked ? 'Monthly request limit exceeded' : 'Monthly character limit exceeded',
+          body: {
+            success: false,
+            error: 'Monthly limit reached',
+            code: 'quota_exceeded',
+            month,
+            plan: {
+              ...ent.plan,
+            },
+            usage: { requests_used: requestsUsed, chars_used: charsUsed },
+            remaining: {
+              requests_remaining: requestLimit > 0 ? Math.max(0, requestLimit - requestsUsed) : null,
+              chars_remaining: charLimit > 0 ? Math.max(0, charLimit - charsUsed) : null,
+            },
           },
-          usage: { requests_used: requestsUsed, chars_used: charsUsed },
-          remaining: {
-            requests_remaining: requestLimit > 0 ? Math.max(0, requestLimit - requestsUsed) : null,
-            chars_remaining: charLimit > 0 ? Math.max(0, charLimit - charsUsed) : null,
-          },
-        })
-        return
+        }
       }
     }
 
@@ -304,9 +311,15 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         requestedModelId: resolved.effective,
         promptText,
         unitCounts: { inputUnits, outputUnits: 0 },
+        selfHostedOnly: !!overLimit,
       })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Model request failed'
+      if (overLimit) {
+        await recordRejected(overLimit.message)
+        res.status(429).json(overLimit.body)
+        return
+      }
       if (message === 'quota_exceeded') {
         res.status(429).json({ success: false, error: 'Model quota exceeded', code: 'quota_exceeded' })
         return
@@ -338,7 +351,19 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       .reduce((sum, v) => sum + (v as string).length, 0)
 
     let meterInfo: any = null
-    if (supabaseAdmin && v.userId) {
+    if (supabaseAdmin && v.userId && modelResult.self_hosted) {
+      // Served by the owner's own machine: kept in the history, not counted against the monthly limit.
+      await supabaseAdmin.from('translation_requests').insert({
+        user_id: v.userId,
+        month,
+        source_lang: detected_language,
+        target_langs: targets,
+        source_chars: sourceChars,
+        output_chars: outputChars,
+        status: 'success',
+        error_message: null,
+      })
+    } else if (supabaseAdmin && v.userId) {
       const { data: meterData, error: meterErr } = await supabaseAdmin
         .rpc('meter_translation', {
           uid: v.userId,

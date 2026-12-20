@@ -10,6 +10,14 @@ type Preset = { id: string; name: string; key: string; auth_type: 'google' | 'be
 
 const PRESETS: Preset[] = [
   {
+    id: 'macmini',
+    name: 'Mac mini (own server)',
+    key: 'macmini',
+    auth_type: 'bearer',
+    base_url: 'https://llm.proj.si/v1',
+    note: 'Free and not counted against user limits. The same key also powers speech-to-text and text-to-speech. Model: qwen3.5:9b.',
+  },
+  {
     id: 'gemini',
     name: 'Google Gemini',
     key: 'gemini',

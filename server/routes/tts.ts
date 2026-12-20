@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express'
 import crypto from 'crypto'
 import { createClient } from '@supabase/supabase-js'
+import { getMacMiniConnection, macMiniVoiceFor, synthMacMini } from '../lib/macMini.js'
 
 const router = Router()
 
@@ -434,6 +435,30 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       s: stylePrompt,
     }
 
+    // The Mac mini speaks first (English and Hindi). It has no style control, so a custom style goes to Gemini.
+    const macMiniVoice = macMiniVoiceFor({ text: trimmed, lang, gender, requestedVoice })
+    const tryMacMini = async () => {
+      if (!macMiniVoice) return false
+      const key = sha256Hex(JSON.stringify({ ...baseKey, s: '', provider: 'macmini', voice: macMiniVoice }))
+      const hit = cacheGet(key) ?? (await storageTryGet({ cacheKey: key, lang, contentType: 'audio/mpeg' }))
+      let audio = hit ? { buf: hit.buf, contentType: hit.contentType } : null
+      if (!audio) {
+        const conn = await getMacMiniConnection(getSupabaseServiceRoleKey() ? adminClient() : null)
+        if (!conn) return false
+        audio = await synthMacMini({ conn, text: trimmed, voice: macMiniVoice, speed: baseKey.r })
+        if (!audio) return false
+        await storagePut({ cacheKey: key, lang, contentType: audio.contentType, buf: audio.buf }).catch(() => undefined)
+      }
+      cacheSet(key, audio.buf, audio.contentType)
+      res.status(200)
+      res.setHeader('Content-Type', audio.contentType)
+      res.setHeader('Cache-Control', 'private, max-age=600')
+      res.setHeader('X-Tts-Provider', 'macmini')
+      res.send(audio.buf)
+      return true
+    }
+    if (!stylePrompt && (await tryMacMini())) return
+
     if (geminiKey) {
       const voiceName = requestedVoice || (process.env.GEMINI_TTS_VOICE_NAME ?? '').trim() || 'Kore'
       const geminiCacheKey = sha256Hex(JSON.stringify({ ...baseKey, provider: 'gemini', voice: voiceName }))
@@ -456,7 +481,11 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         return
       }
 
-      const gemini = await synthGemini({ apiKey: geminiKey, text: trimmed, lang, stylePrompt, voiceName })
+      const gemini = await synthGemini({ apiKey: geminiKey, text: trimmed, lang, stylePrompt, voiceName }).catch((err) => {
+        // Out of quota or down: carry on to the next voice instead of failing the request.
+        console.error('[tts] gemini failed, using the next provider:', err instanceof Error ? err.message : err)
+        return null
+      })
       if (gemini) {
         cacheSet(geminiCacheKey, gemini.buf, gemini.contentType)
         await storagePut({ cacheKey: geminiCacheKey, lang, contentType: gemini.contentType, buf: gemini.buf })
@@ -467,6 +496,8 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         return
       }
     }
+
+    if (stylePrompt && (await tryMacMini())) return
 
     if (!googleTtsKey) {
       res.status(500).json({ success: false, error: 'No TTS provider configured on server (missing GEMINI_API_KEY/GOOGLE_API_KEY and GOOGLE_TTS_API_KEY)' })
