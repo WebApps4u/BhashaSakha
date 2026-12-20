@@ -33,10 +33,6 @@ const inferGender = (voice: SpeechSynthesisVoice): 'female' | 'male' | 'unknown'
 }
 
 let requestSeq = 0
-let audioSeq = 0
-let audioEl: HTMLAudioElement | null = null
-let audioAbort: AbortController | null = null
-let audioObjectUrl: string | null = null
 
 const waitForVoices = (timeoutMs = 800) => {
   if (typeof window === 'undefined') return Promise.resolve([] as SpeechSynthesisVoice[])
@@ -78,16 +74,16 @@ export function speakTts({
   pitch: number
   volume: number
 }) {
-  if (typeof window === 'undefined') return false
-  if (!('speechSynthesis' in window)) return false
+  if (typeof window === 'undefined') return Promise.resolve(false)
+  if (!('speechSynthesis' in window)) return Promise.resolve(false)
   const trimmed = text.trim()
-  if (!trimmed) return false
+  if (!trimmed) return Promise.resolve(false)
 
   const id = ++requestSeq
-  void (async () => {
+  return (async () => {
     const synth = window.speechSynthesis
     await waitForVoices()
-    if (id !== requestSeq) return
+    if (id !== requestSeq) return false
 
     const utter = new SpeechSynthesisUtterance(trimmed)
     utter.lang = normalizeLangTag(lang)
@@ -126,22 +122,104 @@ export function speakTts({
 
     synth.cancel()
     await tick(30)
-    if (id !== requestSeq) return
+    if (id !== requestSeq) return false
     synth.speak(utter)
 
     await tick(250)
-    if (id !== requestSeq) return
+    if (id !== requestSeq) return false
     if (!synth.speaking && !synth.pending) {
       synth.cancel()
       await tick(30)
-      if (id !== requestSeq) return
+      if (id !== requestSeq) return false
       synth.speak(utter)
     }
-  })()
 
-  return true
+    // Chrome does not always report the end, so there is a limit as well.
+    const deadline = Date.now() + 4000 + trimmed.length * 150
+    while (id === requestSeq && (synth.speaking || synth.pending) && Date.now() < deadline) await tick(100)
+    return true
+  })()
 }
 
+/** How long one sentence may hold up the next ones if the browser never reports its end. */
+const MAX_PLAY_MS = 90_000
+
+let audioEl: HTMLAudioElement | null = null
+let generation = 0
+let waiting = 0
+let playQueue: Promise<unknown> = Promise.resolve()
+const requests = new Set<AbortController>()
+let finishCurrent: (() => void) | null = null
+
+const wordsOf = (s: string) => s.toLowerCase().split(/[^\p{L}\p{M}\p{N}]+/u).filter(Boolean)
+
+/** What the voice said last, with the sentence it was translated from. `until` is Infinity while it speaks. */
+let spoken: Array<{ texts: string[]; until: number }> = []
+const OWN_VOICE_MS = 4000
+
+/**
+ * True when the microphone has most likely picked up the app's own voice. The speech model often turns
+ * that back into the original language, so the original sentence is compared as well.
+ */
+export const isOwnVoice = (heard: string) => {
+  const words = wordsOf(heard)
+  if (words.length < 3) return false
+  const now = Date.now()
+  return spoken.some((s) => {
+    if (s.until < now) return false
+    return s.texts.some((t) => {
+      const known = new Set(wordsOf(t))
+      return words.filter((w) => known.has(w)).length / words.length >= 0.6
+    })
+  })
+}
+
+/** Stops the voice and forgets everything still waiting to be spoken. */
+export const stopTts = () => {
+  generation++
+  requests.forEach((c) => c.abort())
+  requests.clear()
+  audioEl?.pause()
+  finishCurrent?.()
+  if (typeof window !== 'undefined' && 'speechSynthesis' in window) {
+    requestSeq++
+    window.speechSynthesis.cancel()
+  }
+}
+
+/** Plays to the end. Resolves false when the browser refuses to play it. */
+const playBlob = async (blob: Blob, volume: number) => {
+  if (!audioEl) audioEl = new Audio()
+  const el = audioEl
+  const url = URL.createObjectURL(blob)
+  let timer = 0
+  try {
+    const ended = new Promise<void>((resolve) => {
+      finishCurrent = resolve
+      el.onended = () => resolve()
+      el.onerror = () => resolve()
+      timer = window.setTimeout(resolve, MAX_PLAY_MS)
+    })
+    el.src = url
+    el.volume = Math.min(1, Math.max(0, volume))
+    // Someone who talks without a break gets ahead of the voice: catch up a little instead of skipping words.
+    el.playbackRate = waiting > 2 ? 1.3 : waiting > 1 ? 1.15 : 1
+    await el.play()
+    await ended
+    return true
+  } catch {
+    return false
+  } finally {
+    window.clearTimeout(timer)
+    finishCurrent = null
+    URL.revokeObjectURL(url)
+  }
+}
+
+/**
+ * Speaks a text after the ones before it. The audio is fetched right away, so the next sentence
+ * is ready when the current one ends. Resolves when this text has been spoken.
+ */
 export async function playServerTts({
   text,
   lang,
@@ -150,6 +228,7 @@ export async function playServerTts({
   pitch,
   volume,
   stylePrompt,
+  sourceText = '',
 }: {
   text: string
   lang: string
@@ -158,54 +237,57 @@ export async function playServerTts({
   pitch: number
   volume: number
   stylePrompt?: string
+  /** The sentence this is a translation of, see isOwnVoice. */
+  sourceText?: string
 }) {
   if (typeof window === 'undefined') return false
   const trimmed = text.trim()
   if (!trimmed) return false
 
-  const { data } = await supabase.auth.getSession()
-  const token = data.session?.access_token ?? ''
-  if (!token) return false
-
-  audioSeq += 1
-  const id = audioSeq
-  if (!audioEl) audioEl = new Audio()
-  if (audioAbort) audioAbort.abort()
-  audioAbort = new AbortController()
-  if (audioObjectUrl) {
-    URL.revokeObjectURL(audioObjectUrl)
-    audioObjectUrl = null
-  }
-  audioEl.pause()
-  audioEl.currentTime = 0
-  audioEl.volume = Math.min(1, Math.max(0, volume))
-
+  const mine = generation
   const genderParam = gender === 'female' ? 'FEMALE' : gender === 'male' ? 'MALE' : 'NEUTRAL'
 
-  try {
-    const resp = await fetch('/api/tts', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
-      body: JSON.stringify({ text: trimmed, lang, gender: genderParam, rate, pitch, style: String(stylePrompt ?? '').slice(0, 240) || undefined }),
-      signal: audioAbort.signal,
-    })
-
-    if (id !== audioSeq) return false
-    if (!resp.ok) {
-      return speakTts({ text: trimmed, lang, voiceUri: '', gender, rate, pitch, volume })
-    }
-    const blob = await resp.blob()
-    if (id !== audioSeq) return false
-    audioObjectUrl = URL.createObjectURL(blob)
-    audioEl.src = audioObjectUrl
-
+  const load = async (): Promise<Blob | null> => {
+    const controller = new AbortController()
+    requests.add(controller)
+    const timer = window.setTimeout(() => controller.abort(), 30_000)
     try {
-      await audioEl.play()
-      return true
+      const token = (await supabase.auth.getSession()).data.session?.access_token ?? ''
+      if (!token) return null
+      const resp = await fetch('/api/tts', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ text: trimmed, lang, gender: genderParam, rate, pitch, style: String(stylePrompt ?? '').slice(0, 240) || undefined }),
+        signal: controller.signal,
+      })
+      return resp.ok ? await resp.blob() : null
     } catch {
-      return speakTts({ text: trimmed, lang, voiceUri: '', gender, rate, pitch, volume })
+      return null
+    } finally {
+      window.clearTimeout(timer)
+      requests.delete(controller)
     }
-  } catch {
-    return speakTts({ text: trimmed, lang, voiceUri: '', gender, rate, pitch, volume })
   }
+
+  waiting++
+  const audio = load()
+  const turn = playQueue.then(async () => {
+    try {
+      const blob = await audio
+      if (mine !== generation) return false
+      const entry = { texts: [trimmed, sourceText], until: Infinity }
+      spoken = [...spoken.slice(-2), entry]
+      try {
+        if (blob && (await playBlob(blob, volume))) return true
+        if (mine !== generation) return false
+        return await speakTts({ text: trimmed, lang, voiceUri: '', gender, rate, pitch, volume })
+      } finally {
+        entry.until = Date.now() + OWN_VOICE_MS
+      }
+    } finally {
+      waiting--
+    }
+  })
+  playQueue = turn.catch(() => undefined)
+  return turn
 }

@@ -8,7 +8,7 @@ import { useSpeechCaptions } from '@/hooks/useSpeechCaptions'
 import LiveTab from '@/components/session/LiveTab'
 import SessionHeader from '@/components/session/SessionHeader'
 import { useSettingsStore } from '@/store/settingsStore'
-import { playServerTts } from '@/utils/tts'
+import { isOwnVoice, playServerTts, stopTts } from '@/utils/tts'
 import { extractRisks } from '@/utils/risk'
 
 type SessionRow = {
@@ -149,6 +149,11 @@ export default function Session() {
   const shareUrl = useMemo(() => (session ? `${window.location.origin}/s/${session.id}` : ''), [session])
 
   const nextSeqRef = useRef<number>(1)
+
+  useEffect(() => {
+    if (!ttsEnabled) stopTts()
+  }, [ttsEnabled])
+  useEffect(() => () => stopTts(), [])
 
   useEffect(() => {
     if (!isReady) return
@@ -346,7 +351,7 @@ export default function Session() {
   const speech = useSpeechCaptions({
     enabled: isOwner,
     onFinal: async ({ text, startMs, endMs }) => {
-      if (!sessionId) return
+      if (!sessionId || isOwnVoice(text)) return
       const seq = nextSeqRef.current++
 
       const optimistic: SegmentRow = {
@@ -465,7 +470,7 @@ export default function Session() {
           if (ttsEnabled && ttsLang) {
             const speakText = rows.find((r) => r.target_lang === ttsLang)?.text
             if (speakText) {
-              await playServerTts({ text: speakText, lang: ttsLang, gender: ttsGender, rate: ttsRate, pitch: ttsPitch, volume: ttsVolume, stylePrompt: ttsStylePrompt })
+              await playServerTts({ text: speakText, lang: ttsLang, gender: ttsGender, rate: ttsRate, pitch: ttsPitch, volume: ttsVolume, stylePrompt: ttsStylePrompt, sourceText: text })
             }
           }
         }

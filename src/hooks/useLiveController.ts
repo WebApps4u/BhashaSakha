@@ -1,7 +1,7 @@
 import { useEffect, useMemo, useRef, useState } from 'react'
 import { supabase } from '@/lib/supabaseClient'
 import { useSettingsStore } from '@/store/settingsStore'
-import { playServerTts } from '@/utils/tts'
+import { isOwnVoice, playServerTts, stopTts } from '@/utils/tts'
 import { extractRisks } from '@/utils/risk'
 import type { SessionMode } from '@/lib/liveSections'
 
@@ -61,8 +61,24 @@ export function useLiveController({
   const [translatingIds, setTranslatingIds] = useState<Record<string, true>>({})
   const nextSeqRef = useRef(1)
 
-  const inflightRef = useRef(0)
-  const queueRef = useRef<Array<() => Promise<void>>>([])
+  const saveQueueRef = useRef<Promise<unknown>>(Promise.resolve())
+  const speakOrderRef = useRef<Promise<void>>(Promise.resolve())
+  /** Database segment id -> id of the line on screen. */
+  const localIdRef = useRef<Record<string, string>>({})
+
+  // Switching the voice off has to silence phrases that are already on their way.
+  const ttsRef = useRef({ enabled: ttsEnabled })
+  ttsRef.current.enabled = ttsEnabled
+  useEffect(() => {
+    if (!ttsEnabled) stopTts()
+  }, [ttsEnabled])
+  useEffect(
+    () => () => {
+      ttsRef.current.enabled = false
+      stopTts()
+    },
+    [],
+  )
 
   const desiredVisibility = useMemo(() => (privacy === 'shareable' ? 'public' : 'private'), [privacy])
 
@@ -162,57 +178,58 @@ export function useLiveController({
     }))
 
     if (!translationRows.length) return
-    const { data: upserted, error: upsertErr } = await supabase
-      .from('translations')
-      .upsert(translationRows, { onConflict: 'segment_id,target_lang' })
-      .select('id,segment_id,target_lang,text')
+    const { error: upsertErr } = await supabase.from('translations').upsert(translationRows, { onConflict: 'segment_id,target_lang' })
     if (upsertErr) throw upsertErr
-
-    const rows = (upserted ?? []) as TranslationRow[]
-    setTranslationsBySegmentId((prev) => ({ ...prev, [segId]: rows }))
-  }
-
-  const enqueue = (fn: () => Promise<void>) => {
-    queueRef.current.push(fn)
-    void drainQueue()
-  }
-
-  const drainQueue = async () => {
-    if (inflightRef.current >= 2) return
-    const job = queueRef.current.shift()
-    if (!job) return
-    inflightRef.current += 1
-    try {
-      await job()
-    } finally {
-      inflightRef.current -= 1
-      void drainQueue()
-    }
   }
 
   const onFinal = async ({ text, startMs, endMs }: { text: string; startMs: number; endMs: number }) => {
-    let optimisticId: string | null = null
+    if (!userId || isOwnVoice(text)) return
+
+    // The line keeps this id on screen; the database row gets its own.
+    const id = crypto.randomUUID()
+    const seq = nextSeqRef.current++
+    setSegments((prev) => [...prev, { id, seq, speaker_label: speakerLabel, detected_lang: null, text }].sort((a, b) => a.seq - b.seq))
+
+    // One after the other: the first phrase creates the session that the others belong to.
+    const saved = saveQueueRef.current.then(() => insertSegmentViaServer({ seq, speakerLabel, startMs, endMs, text }))
+    saveQueueRef.current = saved.catch(() => undefined)
+
+    const translated = isTranslateOn && targetLangs.length > 0 ? translateOnly(text, targetLangs) : null
+    if (translated) {
+      setTranslatingIds((prev) => ({ ...prev, [id]: true }))
+      const shown = translated
+        .then((result) => {
+          const rows = Object.entries(result.translations).map(([lang, t]) => ({ segment_id: id, target_lang: lang, text: t }))
+          setTranslationsBySegmentId((prev) => ({ ...prev, [id]: rows }))
+          return rows
+        })
+        .finally(() => {
+          setTranslatingIds((prev) => {
+            const next = { ...prev }
+            delete next[id]
+            return next
+          })
+        })
+
+      // Spoken in the order it was said, even when a later phrase is translated first.
+      speakOrderRef.current = speakOrderRef.current.then(async () => {
+        const rows = await shown.catch(() => null)
+        const speakText = ttsRef.current.enabled ? rows?.find((r) => r.target_lang === ttsLang)?.text : ''
+        if (!speakText) return
+        void playServerTts({ text: speakText, lang: ttsLang, gender: ttsGender, rate: ttsRate, pitch: ttsPitch, volume: ttsVolume, stylePrompt: ttsStylePrompt, sourceText: text })
+      })
+      void shown.catch((err) => setError(err instanceof Error ? err.message : 'Translation failed'))
+    }
+
     try {
-      if (!userId) return
-
-      const seq = nextSeqRef.current++
-      optimisticId = crypto.randomUUID()
-      setSegments((prev) => [...prev, { id: optimisticId, seq, speaker_label: speakerLabel, detected_lang: null, text }].sort((a, b) => a.seq - b.seq))
-
-      const shouldTranslate = isTranslateOn && targetLangs.length > 0
-      const translatePromise = shouldTranslate ? translateOnly(text, targetLangs) : null
-
-      if (shouldTranslate) {
-        setTranslatingIds((prev) => ({ ...prev, [optimisticId]: true }))
-      }
-
-      const saved = await insertSegmentViaServer({ seq, speakerLabel, startMs, endMs, text })
+      const { segmentId } = await saved
+      localIdRef.current[segmentId] = id
 
       if (sessionMode === 'banking') {
         const risks = extractRisks(text)
         if (risks.length) {
           const rows = risks.map((r) => ({
-            segment_id: saved.segmentId,
+            segment_id: segmentId,
             risk_type: r.type,
             value_raw: r.raw,
             value_redacted: r.redacted,
@@ -222,84 +239,15 @@ export function useLiveController({
         }
       }
 
-      setSegments((prev) => prev.map((s) => (s.id === optimisticId ? { ...s, id: saved.segmentId } : s)))
-
-      if (shouldTranslate) {
-        setTranslatingIds((prev) => {
-          const next = { ...prev }
-          delete next[optimisticId]
-          next[saved.segmentId] = true
-          return next
-        })
-        setTranslationsBySegmentId((prev) => {
-          if (!prev[optimisticId]) return prev
-          const next = { ...prev }
-          next[saved.segmentId] = prev[optimisticId]
-          delete next[optimisticId]
-          return next
-        })
-      }
-
-      if (!shouldTranslate || !translatePromise) return
-
-      void translatePromise
-        .then((result) => {
-          const rows = Object.entries(result.translations).map(([lang, translatedText]) => ({
-            segment_id: saved.segmentId,
-            target_lang: lang,
-            text: translatedText,
-          }))
-
-          setTranslationsBySegmentId((prev) => ({ ...prev, [saved.segmentId]: rows }))
-          setTranslatingIds((prev) => {
-            const next = { ...prev }
-            delete next[saved.segmentId]
-            return next
-          })
-
-          enqueue(async () => {
-            if (ttsEnabled && ttsLang) {
-              const speakText = rows.find((r) => r.target_lang === ttsLang)?.text
-              if (speakText) {
-                await playServerTts({
-                  text: speakText,
-                  lang: ttsLang,
-                  gender: ttsGender,
-                  rate: ttsRate,
-                  pitch: ttsPitch,
-                  volume: ttsVolume,
-                  stylePrompt: ttsStylePrompt,
-                })
-              }
-            }
-
-            await persistTranslation(saved.segmentId, result.detected, result.translations)
-          })
-        })
-        .catch((err) => {
-          setTranslatingIds((prev) => {
-            const next = { ...prev }
-            delete next[saved.segmentId]
-            return next
-          })
-          setError(err instanceof Error ? err.message : 'Translation failed')
-        })
+      // Not awaited: the next phrase and the stop button do not have to wait for the translation.
+      void translated
+        ?.then(
+          (r) => persistTranslation(segmentId, r.detected, r.translations),
+          () => undefined, // already reported above
+        )
+        .catch((err) => setError(err instanceof Error ? err.message : 'Live capture failed'))
     } catch (err) {
-      if (optimisticId) {
-        setSegments((prev) => prev.filter((s) => s.id !== optimisticId))
-        setTranslationsBySegmentId((prev) => {
-          if (!prev[optimisticId!]) return prev
-          const next = { ...prev }
-          delete next[optimisticId!]
-          return next
-        })
-        setTranslatingIds((prev) => {
-          if (!prev[optimisticId!]) return prev
-          const next = { ...prev }
-          delete next[optimisticId!]
-          return next
-        })
-      }
+      // The words and their translation stay on screen; only saving them failed.
       setError(err instanceof Error ? err.message : 'Live capture failed')
     }
   }
@@ -338,11 +286,11 @@ export function useLiveController({
           .maybeSingle()
         if (!seg || seg.session_id !== sessionId) return
 
+        const lineId = localIdRef.current[row.segment_id]
+        if (!lineId) return
         setTranslationsBySegmentId((prev) => {
-          const list = prev[row.segment_id] ?? []
-          const idx = list.findIndex((x) => x.id === row.id)
-          const nextList = idx >= 0 ? list.map((x) => (x.id === row.id ? row : x)) : [...list, row]
-          return { ...prev, [row.segment_id]: nextList }
+          const rest = (prev[lineId] ?? []).filter((r) => r.target_lang !== row.target_lang)
+          return { ...prev, [lineId]: [...rest, row] }
         })
       })
       .subscribe()
