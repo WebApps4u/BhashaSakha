@@ -134,7 +134,7 @@ export default function InterviewReport() {
             {!error ? <Loader2 className="mx-auto h-6 w-6 animate-spin" /> : null}
             <h1 className="mt-6 text-2xl font-light">Reviewing your interview</h1>
             <p className="mt-2 text-sm text-neutral-500" aria-live="polite">
-              {evalProgress ? `Evaluated ${evalProgress.evaluated} of ${evalProgress.total} questions…` : 'Checking every answer against what you actually said. This takes about a minute.'}
+              {evalProgress ? `Evaluated ${evalProgress.evaluated} of ${evalProgress.total} questions…` : 'Checking every answer against what you actually said. This can take a few minutes.'}
             </p>
             {error ? (
               <div className="mt-6 space-y-4">

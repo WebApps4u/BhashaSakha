@@ -118,7 +118,7 @@ export const buildShortAnalysisPrompt = (input: { resumeText: string; jdText: st
     clip(input.jdText, 3_000) || '(not provided)',
     '',
     'Return ONLY this JSON, on one line without indentation, at most 6 words per list item:',
-    `{"name":string|null,"role":string|null,"company":string|null,"years":number|null,"level":${list(EXPERIENCE_LEVELS)},"jobs":[{"title":string,"company":string,"period":string}] max 3,"education":[string] max 1,"skills":[string] max 5,"tools":[string] max 4,"projects":[{"name":string,"summary":string}] max 2,"achievements":[string] max 2,"required":["skill the job asks for"] max 5,"duties":["task in the new job"] max 3,"matching":["required skill shown in the resume"] max 4,"missing":["required skill with no evidence in the resume"] max 4,"score":0-100|null,"weak":[string] max 2,"deep_dive":[string] max 2,"claims":[{"claim":string,"quote":"copied word for word from the resume, max 10 words","topic":string}] max 3,"focus":["topic the interview should cover"] max 4,"family":${list(ROLE_FAMILIES)},"domain":string|null,"target_role":string,"interview_type":${list(INTERVIEW_TYPES)},"difficulty":${list(DIFFICULTIES)},"why_level":"max 10 words","why_type":"max 10 words","summary":"max 25 words"}`,
+    `{"name":string|null,"role":string|null,"company":string|null,"years":number|null,"level":${list(EXPERIENCE_LEVELS)},"jobs":[{"title":string,"company":string,"period":string}] max 3,"education":[string] max 1,"skills":[string] max 5,"tools":[string] max 4,"projects":[{"name":string,"summary":string}] max 2,"achievements":[string] max 2,"required":["skill the job asks for"] max 5,"duties":["task in the new job"] max 3,"matching":["required skill shown in the resume"] max 4,"missing":["required skill with no evidence in the resume"] max 4,"score":0-100|null,"weak":[string] max 2,"deep_dive":[string] max 2,"claims":[always 3: {"claim":string,"quote":"copied word for word from the resume, max 10 words","topic":string}],"focus":["topic the interview should cover"] max 4,"family":${list(ROLE_FAMILIES)},"domain":string|null,"target_role":string,"interview_type":${list(INTERVIEW_TYPES)},"difficulty":${list(DIFFICULTIES)},"why_level":"max 10 words","why_type":"max 10 words","summary":"max 25 words"}`,
   ].join('\n')
 
 const SHORT_LEVEL: Record<string, { interview_level: string; duration_min: number }> = {
@@ -157,10 +157,11 @@ export const expandShortAnalysis = (o: any) => {
       ? { title: o.target_role ?? null, company: null, summary: '', required_skills: words(o.required), nice_to_have: [], responsibilities: words(o.duties) }
       : null,
     match: { matching_skills: words(o.matching), missing_skills: words(o.missing), partial_skills: [], match_score: o.score ?? null },
-    weak_areas: words(o.weak),
+    weak_areas: words(o.weak).length ? words(o.weak) : words(o.missing),
     career_gaps: [],
     deep_dive_areas: words(o.deep_dive),
-    resume_claims: arr(o.claims).map((c, i) => ({ claim: c?.claim, source_quote: c?.quote, topic: c?.topic, priority: i + 1 })),
+    // The caller keeps only claims whose quote is really in the resume; achievements are usually copied from it.
+    resume_claims: (arr(o.claims).length ? arr(o.claims) : words(o.achievements).map((x: string) => ({ claim: x, quote: x, topic: '' }))).map((c, i) => ({ claim: c?.claim, source_quote: c?.quote, topic: c?.topic, priority: i + 1 })),
     focus_areas: focus,
     likely_topics: focus,
     role_family: o.family,
@@ -180,6 +181,38 @@ export const expandShortAnalysis = (o: any) => {
     summary: o.summary ?? '',
   }
 }
+
+/** The next interviewer line. Same decisions as buildDirectorPrompt, with only the rules that matter most. */
+export const buildShortDirectorPrompt = (c: DirectorContext) =>
+  [
+    'You play the interviewers in a realistic mock job interview on a video call. Write the single next thing an interviewer says.',
+    `ROLE: ${c.config.target_role}${c.config.company_name ? ` at ${c.config.company_name}` : ''} | level: ${c.config.experience_level} | interview: ${c.config.interview_type} | difficulty: ${c.config.difficulty} | tone: ${c.config.style} | mode: ${c.config.mode}`,
+    c.config.focus_topics.length ? `FOCUS ON: ${c.config.focus_topics.slice(0, 5).join(', ')}` : '',
+    `PANEL: ${c.panel.map((p) => `${p.id} = ${p.name}, ${p.title}`).join('; ')}`,
+    'CANDIDATE:',
+    clip(c.profileSummary, 1200),
+    c.unprobedClaims.length ? `RESUME CLAIMS TO TEST: ${c.unprobedClaims.slice(0, 3).map((x) => `${x.id}: ${x.claim}`).join('; ')}` : '',
+    `ROUND: ${c.round.label} - ${c.round.description}. Best panelists: ${c.round.persona_kinds.join(', ')}.`,
+    c.notes.length ? `EARLIER ANSWERS:\n${c.notes.slice(-6).join('\n')}` : '',
+    'RECENT TRANSCRIPT:',
+    c.recentTranscript.split('\n').slice(-4).map((l) => l.slice(0, 350)).join('\n'),
+    `LATEST ANSWER ${c.latestAnswerRef}: "${clip(c.latestAnswer, 2000)}"`,
+    'RULES:',
+    '- Speak naturally, 1-2 short sentences, at most 35 words, exactly ONE question. No compliments, no lists. Never say you are an AI.',
+    '- Ask something new and specific. Never repeat a question.',
+    c.closingReply
+      ? '- CLOSING: answer the candidate\'s question briefly in general terms if there is one, thank them and close. Ask no question. action must be "wrap_up".'
+      : c.roundChanged || c.currentThread.followUps >= c.currentThread.maxFollowUps
+        ? '- Start a NEW topic that fits this round: action "next_topic".'
+        : '- Vague answer or a claim without proof: action "follow_up". Complete answer, or the candidate does not know: action "next_topic". Candidate asked something: action "respond", answer briefly.\n- If the candidate did not hear or understand, or asks to repeat: action "respond" and ask the LAST QUESTION in the transcript again in simpler words, nothing new.',
+    c.recentOpeners.length ? `- Do not begin with: ${c.recentOpeners.map((x) => `"${x}"`).join(', ')}.` : '',
+    '- Never ask about age, religion, caste, family, health or nationality.',
+    c.config.mode === 'stress' ? '- Push back politely on vague claims and ask for numbers.' : '',
+    'Return ONLY this JSON on one line:',
+    `{"action": "follow_up" | "next_topic" | "respond" | "probe_resume_claim"${c.closingReply ? ' | "wrap_up"' : ''}, "persona_id": ${c.panel.map((p) => `"${p.id}"`).join(' | ')}, "utterance": string, "resume_claim_id": string|null, "difficulty": 1-5, "answer_note": "what the candidate said, max 12 words", "answer_quality": "strong" | "adequate" | "weak" | "non_answer"${c.config.mode === 'practice' ? ', "practice_tip": "one sentence of coaching, max 20 words"' : ''}}`,
+  ]
+    .filter((line) => line !== '')
+    .join('\n')
 
 export const buildShortEvaluationPrompt = (input: { config: InterviewConfig; profileFacts: string; jdSummary: string; threadTranscript: string }) =>
   [

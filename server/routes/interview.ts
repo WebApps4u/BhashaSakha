@@ -33,10 +33,12 @@ import {
   buildDirectorPrompt,
   buildEvaluationPrompt,
   buildShortAnalysisPrompt,
+  buildShortDirectorPrompt,
   buildShortEvaluationPrompt,
   buildSummaryPrompt,
   expandShortAnalysis,
   expandShortEvaluation,
+  type DirectorContext,
 } from '../lib/interview/prompts.js'
 
 const router = Router()
@@ -89,7 +91,7 @@ const sendModelError = (res: Response, err: unknown, context: string) => {
   if (msg === 'model_not_allowed') return jsonError(res, 403, 'Interview practice is not enabled for your plan.', { code: 'model_not_allowed' })
   console.error(`[interview] ${context} failed:`, msg, (err as any)?.details ?? '')
   // The AI provider's own rate/usage limit (not the user's plan quota).
-  if (msg === 'provider_http_429') return jsonError(res, 503, 'The AI service has reached its usage limit for now. Please try again later.', { code: 'provider_capacity' })
+  if (msg === 'provider_http_429') return jsonError(res, 503, 'The AI service is busy right now. Please try again in a minute.', { code: 'provider_capacity' })
   return jsonError(res, 502, 'The AI service is temporarily unavailable. Please try again.', { code: 'model_unavailable' })
 }
 
@@ -739,7 +741,7 @@ router.post('/sessions/:id/turns', async (req: Request, res: Response): Promise<
     const intensityBonus = config.intensity === 'very_challenging' ? 1 : config.intensity === 'challenging' ? 0.5 : 0
     const baseline = Math.min(5, Math.max(1, Math.round((round.base_difficulty + DIFFICULTY_BASELINE[config.difficulty]) / 2 + intensityBonus)))
 
-    const promptText = buildDirectorPrompt({
+    const directorContext: DirectorContext = {
       config,
       panel,
       profileSummary: profileSummary(analysis),
@@ -761,7 +763,8 @@ router.post('/sessions/:id/turns', async (req: Request, res: Response): Promise<
         .filter((t) => t.speaker === 'interviewer')
         .slice(-2)
         .map((t) => t.text.split(/\s+/).slice(0, 4).join(' ')),
-    })
+    }
+    const promptText = buildDirectorPrompt(directorContext)
 
     let out: any
     try {
@@ -772,6 +775,7 @@ router.post('/sessions/:id/turns', async (req: Request, res: Response): Promise<
         promptText,
         unitCounts: { inputUnits: promptText.length, outputUnits: 0 },
         generation: { temperature: 0.7, thinkingBudget: 0 },
+        selfHostedPromptText: buildShortDirectorPrompt(directorContext),
       })
       out = result.output_json
     } catch (err) {
@@ -1103,6 +1107,11 @@ router.post('/sessions/:id/evaluate', async (req: Request, res: Response): Promi
       })
       debrief = result.output_json ?? {}
     } catch (err) {
+      // Busy with somebody else's work: the page asks again by itself.
+      if (ownServerOnly && err instanceof Error && err.message === 'provider_http_429') {
+        res.status(200).json({ success: true, status: 'partial', evaluated: threads.length, total: threads.length, failures: 1 })
+        return
+      }
       return sendModelError(res, err, 'summary')
     }
 

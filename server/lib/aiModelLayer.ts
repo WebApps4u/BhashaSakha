@@ -84,6 +84,9 @@ const SELF_HOSTED_TIMEOUT_MS = 12_000
 // How long to wait for a free slot before the cloud answers, and when there is no cloud to turn to.
 const SELF_HOSTED_BUSY_WAIT_MS = 5_000
 const SELF_HOSTED_BUSY_WAIT_ONLY_MS = 12_000
+const SELF_HOSTED_LONG_BUSY_WAIT_ONLY_MS = 22_000
+// With no cloud to hand over to, a slow answer beats an error.
+const SELF_HOSTED_TIMEOUT_ONLY_MS = 25_000
 const SELF_HOSTED_LONG_TIMEOUT_MS = 25_000
 // With no cloud to hand over to, a long answer may use nearly the whole request.
 const SELF_HOSTED_LONG_TIMEOUT_ONLY_MS = 50_000
@@ -663,7 +666,7 @@ export const runModelRequest = async ({
       }
       const cloudNext = prioritizedAttempts.slice(i + 1).some((a) => availability.available.has(a.providerKey) && a.providerKey !== MAC_MINI_PROVIDER_KEY)
       const longTask = (generation.thinkingBudget ?? 0) > 0
-      const timeoutMs = Math.min(selfHosted ? (longTask ? (cloudNext ? SELF_HOSTED_LONG_TIMEOUT_MS : SELF_HOSTED_LONG_TIMEOUT_ONLY_MS) : SELF_HOSTED_TIMEOUT_MS) : PROVIDER_TIMEOUT_MS, timeLeft())
+      const timeoutMs = Math.min(selfHosted ? (longTask ? (cloudNext ? SELF_HOSTED_LONG_TIMEOUT_MS : SELF_HOSTED_LONG_TIMEOUT_ONLY_MS) : cloudNext ? SELF_HOSTED_TIMEOUT_MS : SELF_HOSTED_TIMEOUT_ONLY_MS) : PROVIDER_TIMEOUT_MS, timeLeft())
       const [mappedName, candidates] = await Promise.all([
         cachedConfig(`mapping:${effectiveModel.id}:${provider.id}`, () => resolveProviderModelName(supabase, effectiveModel.id, provider.id)),
         providerKeyCandidates(supabase, provider),
@@ -687,7 +690,7 @@ export const runModelRequest = async ({
                 if (!selfHosted) throw err
                 return { status: 0, ok: false, raw: 'timeout', content: '' }
               })
-        const busyWaitMs = paidBlocked || !cloudNext ? SELF_HOSTED_BUSY_WAIT_ONLY_MS : SELF_HOSTED_BUSY_WAIT_MS
+        const busyWaitMs = !cloudNext && longTask ? SELF_HOSTED_LONG_BUSY_WAIT_ONLY_MS : paidBlocked || !cloudNext ? SELF_HOSTED_BUSY_WAIT_ONLY_MS : SELF_HOSTED_BUSY_WAIT_MS
         let result = selfHosted ? await retryWhileBusy(() => callOnce(), busyWaitMs) : await callOnce()
         // With no cloud to correct a doubtful answer, ask once more; a little variation avoids the same slip.
         if (selfHosted && !cloudNext && !longTask && result.ok && timeLeft() > SELF_HOSTED_TIMEOUT_MS) {
