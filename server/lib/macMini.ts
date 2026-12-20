@@ -1,7 +1,6 @@
 // The owner's self-hosted gateway (LLM, speech-to-text, text-to-speech) on an OpenAI-compatible API.
-// It is the main provider; the cloud providers are the fallback. Everything here is inert until a key
-// exists, so the app behaves exactly as before when the gateway is not configured.
-import { decryptSecret } from './cryptoVault.js'
+// It is the main provider; the cloud providers are the fallback. Everything here is inert until
+// MACMINI_API_KEY is set, so the app behaves exactly as before when the gateway is not configured.
 
 type SupabaseLike = { from: (table: string) => any }
 
@@ -9,19 +8,8 @@ export const MAC_MINI_PROVIDER_KEY = 'macmini'
 
 export const macMiniBaseUrl = () => (process.env.MACMINI_BASE_URL ?? 'https://llm.proj.si/v1').trim().replace(/\/$/, '')
 
-const hostOf = (url: string) => {
-  try {
-    return new URL(url).host.toLowerCase()
-  } catch {
-    return ''
-  }
-}
-
-export const isMacMiniProvider = (provider: { key: string; base_url: string | null }) => {
-  if (provider.key === MAC_MINI_PROVIDER_KEY) return true
-  const host = hostOf(provider.base_url ?? '')
-  return !!host && host === hostOf(macMiniBaseUrl())
-}
+/** Requests for this provider always go to MACMINI_BASE_URL, whatever address an admin page has stored. */
+export const isMacMiniProvider = (provider: { key: string }) => provider.key === MAC_MINI_PROVIDER_KEY
 
 // After a failure the gateway is skipped briefly, so one outage does not add a timeout to every request.
 const COOLDOWN_MS = 45_000
@@ -36,44 +24,28 @@ export const noteMacMiniSuccess = (service: MacMiniService) => {
   downUntil.delete(service)
 }
 
-let keyCache: { at: number; baseUrl: string; apiKey: string } | null = null
-const KEY_TTL_MS = 60_000
+let pausedCache: { at: number; paused: boolean } | null = null
+const PAUSED_TTL_MS = 60_000
+
+/** The key lives only in the hosting environment: never in the database, the admin pages or the browser. */
+export const macMiniApiKey = () => (process.env.MACMINI_API_KEY ?? '').trim()
 
 /**
- * Connection for the voice endpoints: the key saved for the Mac mini on the admin "AI providers" page
- * (pausing that provider also pauses voice), else MACMINI_API_KEY. Null when not configured.
+ * Connection for the voice endpoints. Null when no key is set, or when the Mac mini is disabled on the
+ * admin "AI providers" page (so one switch turns off both AI and voice).
  */
 export const getMacMiniConnection = async (supabase: SupabaseLike | null): Promise<{ baseUrl: string; apiKey: string } | null> => {
-  if (keyCache && Date.now() - keyCache.at < KEY_TTL_MS) return keyCache.apiKey ? { baseUrl: keyCache.baseUrl, apiKey: keyCache.apiKey } : null
-  let baseUrl = macMiniBaseUrl()
-  let apiKey = ''
-  let paused = false
-  if (supabase) {
+  const apiKey = macMiniApiKey()
+  if (!apiKey) return null
+  if (supabase && (!pausedCache || Date.now() - pausedCache.at >= PAUSED_TTL_MS)) {
     try {
-      const { data, error } = await supabase.from('ai_providers').select('id,key,base_url,status')
-      if (error) throw new Error(error.message)
-      const provider = ((data ?? []) as any[]).find((p) => isMacMiniProvider(p))
-      if (provider) {
-        paused = provider.status !== 'active'
-        baseUrl = String(provider.base_url || baseUrl).replace(/\/$/, '')
-        const { data: keys } = await supabase
-          .from('ai_provider_keys')
-          .select('key_ciphertext')
-          .eq('provider_id', provider.id)
-          .eq('status', 'active')
-          .order('priority', { ascending: false })
-          .limit(1)
-        const cipher = (keys ?? [])[0]?.key_ciphertext
-        if (cipher) apiKey = decryptSecret(cipher)
-      }
-    } catch (err) {
-      console.error('[macmini] could not load the saved key:', err instanceof Error ? err.message : err)
+      const { data, error } = await supabase.from('ai_providers').select('key,status').eq('key', MAC_MINI_PROVIDER_KEY).maybeSingle()
+      if (!error) pausedCache = { at: Date.now(), paused: !!data && (data as any).status !== 'active' }
+    } catch {
+      // keep the last known state
     }
   }
-  if (paused) apiKey = ''
-  else if (!apiKey) apiKey = (process.env.MACMINI_API_KEY ?? '').trim()
-  keyCache = { at: Date.now(), baseUrl, apiKey }
-  return apiKey ? { baseUrl, apiKey } : null
+  return pausedCache?.paused ? null : { baseUrl: macMiniBaseUrl(), apiKey }
 }
 
 const request = async (url: string, init: RequestInit, timeoutMs: number) => {

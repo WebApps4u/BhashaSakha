@@ -1,7 +1,7 @@
 // Read models and safe write helpers behind the admin "AI providers", "AI models" and "Usage" pages.
 // Everything here runs with the service-role client; callers must enforce admin access.
 
-import { describeProviderError, hasEnvKeyForAuthType, probeProviderModel } from './aiModelLayer.js'
+import { describeProviderError, hasEnvKey, probeProviderModel } from './aiModelLayer.js'
 
 type Db = { from: (table: string) => any; rpc: (fn: string, args?: Record<string, any>) => any }
 
@@ -59,7 +59,7 @@ export const getAiOverview = async (supabase: Db) => {
 
   const providerReady = (p: any) => {
     const activeKeys = keys.filter((k) => k.provider_id === p.id && k.status === 'active').length
-    const env = hasEnvKeyForAuthType(p.auth_type)
+    const env = hasEnvKey(p)
     return { activeKeys, env, hasKey: activeKeys > 0 || env, usable: p.status === 'active' && (activeKeys > 0 || env) }
   }
 

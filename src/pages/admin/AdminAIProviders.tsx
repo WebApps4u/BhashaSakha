@@ -15,7 +15,7 @@ const PRESETS: Preset[] = [
     key: 'macmini',
     auth_type: 'bearer',
     base_url: 'https://llm.proj.si/v1',
-    note: 'Free and not counted against user limits. The same key also powers speech-to-text and text-to-speech. Model: qwen3.5:9b.',
+    note: 'Free and not counted against user limits. Its key is kept only in Vercel (MACMINI_API_KEY), never here. Also powers speech-to-text and text-to-speech. Model: qwen3.5:9b.',
   },
   {
     id: 'gemini',
@@ -594,7 +594,7 @@ function ProviderModal({ provider, existingKeys, onClose, onSaved }: { provider:
             <span className="text-slate-600">Base URL</span>
             <input value={baseUrl} onChange={(e) => setBaseUrl(e.target.value)} placeholder="https://…" className="rounded-xl border border-slate-200 px-3 py-2" />
           </label>
-          {!editing ? (
+          {!editing && slug !== 'macmini' ? (
             <label className="grid gap-1">
               <span className="flex items-center justify-between text-slate-600">
                 API key (optional — you can add it later)

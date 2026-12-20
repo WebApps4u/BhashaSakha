@@ -1,5 +1,5 @@
 import { decryptSecret } from './cryptoVault.js'
-import { isMacMiniProvider, macMiniAvailable, noteMacMiniFailure, noteMacMiniSuccess } from './macMini.js'
+import { isMacMiniProvider, macMiniApiKey, macMiniAvailable, macMiniBaseUrl, noteMacMiniFailure, noteMacMiniSuccess } from './macMini.js'
 
 type SupabaseLike = {
   from: (table: string) => any
@@ -324,6 +324,7 @@ type KeyCandidate = { pkey: ProviderKey | null; apiKey: string }
 
 /** Active keys in priority order (cooling-down keys last), then the server environment key if it is different. */
 const providerKeyCandidates = async (supabase: SupabaseLike, provider: Provider): Promise<KeyCandidate[]> => {
+  if (isMacMiniProvider(provider)) return macMiniApiKey() ? [{ pkey: null, apiKey: macMiniApiKey() }] : []
   const { data, error } = await supabase
     .from('ai_provider_keys')
     .select('id,provider_id,label,key_ciphertext,status,priority')
@@ -499,7 +500,7 @@ const hostOf = (url: string | null | undefined) => {
 const envKeyForProvider = (provider: Provider) => {
   if (provider.auth_type === 'google') return (process.env.GOOGLE_API_KEY ?? '').trim()
   // Each key belongs to one service; never send the OpenAI key to another OpenAI-compatible host.
-  if (isMacMiniProvider(provider)) return (process.env.MACMINI_API_KEY ?? '').trim()
+  if (isMacMiniProvider(provider)) return macMiniApiKey()
   if (provider.auth_type === 'bearer' && /(^|\.)openai\.com$/i.test(hostOf(provider.base_url))) return (process.env.OPENAI_API_KEY ?? '').trim()
   return ''
 }
@@ -521,7 +522,7 @@ const resolveProviderKeysAvailability = async (supabase: SupabaseLike, providers
   for (const p of providers) {
     if (envKeyForProvider(p)) {
       available.add(p.key)
-    } else {
+    } else if (!isMacMiniProvider(p)) {
       dbCheckIds.push(p.id)
     }
   }
@@ -632,7 +633,7 @@ export const runModelRequest = async ({
       const candidates = await providerKeyCandidates(supabase, provider)
       if (!candidates.length) throw new Error(`No active API key configured for provider: ${provider.key}`)
 
-      const baseUrl = provider.base_url || (provider.key === 'gemini' ? 'https://generativelanguage.googleapis.com' : 'https://api.openai.com/v1')
+      const baseUrl = selfHosted ? macMiniBaseUrl() : provider.base_url || (provider.key === 'gemini' ? 'https://generativelanguage.googleapis.com' : 'https://api.openai.com/v1')
 
       // Try this provider's keys in priority order. Another key only helps when the failure is about
       // the key itself (rejected, or its own quota/rate limit); otherwise move on to the next provider.
@@ -807,10 +808,10 @@ const safeFetch = async (url: string, init: RequestInit, timeoutMs: number) => {
   }
 }
 
-export const hasEnvKeyForAuthType = (authType: string) => !!envKeyForProvider({ auth_type: authType } as Provider)
+export const hasEnvKey = (provider: { key: string; auth_type: string; base_url: string | null }) => !!envKeyForProvider(provider as Provider)
 
 const defaultBaseUrl = (provider: Provider) =>
-  (provider.base_url || (provider.auth_type === 'google' ? 'https://generativelanguage.googleapis.com' : 'https://api.openai.com/v1')).replace(/\/$/, '')
+  (isMacMiniProvider(provider) ? macMiniBaseUrl() : provider.base_url || (provider.auth_type === 'google' ? 'https://generativelanguage.googleapis.com' : 'https://api.openai.com/v1')).replace(/\/$/, '')
 
 /** Plain-language explanation of a provider error, for admins. */
 export const describeProviderError = (status: number, raw: string) => {
@@ -832,6 +833,7 @@ export const describeProviderError = (status: number, raw: string) => {
 }
 
 const resolveProviderApiKey = async (supabase: SupabaseLike, provider: Provider, keyId?: string | null) => {
+  if (isMacMiniProvider(provider)) return macMiniApiKey() ? { apiKey: macMiniApiKey(), keyId: null, source: 'server environment' as const, label: 'environment' } : null
   if (keyId) {
     const { data } = await supabase.from('ai_provider_keys').select('id,label,key_ciphertext,provider_id').eq('id', keyId).maybeSingle()
     if (!data || (data as any).provider_id !== provider.id) return null

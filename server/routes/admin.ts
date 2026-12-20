@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express'
 import { createClient } from '@supabase/supabase-js'
 import { encryptSecret } from '../lib/cryptoVault.js'
+import { MAC_MINI_PROVIDER_KEY } from '../lib/macMini.js'
 import { listProviderModels, probeProviderModel } from '../lib/aiModelLayer.js'
 import { getAiOverview, getUsageOverview, monthKeyUtc as aiMonthKey, resetUserUsage, saveModelRoute, testModelRoute } from '../lib/adminAiConsole.js'
 
@@ -254,6 +255,8 @@ router.post('/ai/provider-keys', async (req: Request, res: Response) => {
 
     if (!providerId || !label || !key) return jsonError(res, 400, 'provider_id, label, and key are required')
     const supabase = adminClient()
+    const { data: target } = await supabase.from('ai_providers').select('key').eq('id', providerId).maybeSingle()
+    if ((target as any)?.key === MAC_MINI_PROVIDER_KEY) return jsonError(res, 400, 'The Mac mini key is kept only in Vercel (MACMINI_API_KEY), never in the admin pages.')
     const { data, error } = await supabase
       .from('ai_provider_keys')
       .insert({ provider_id: providerId, label, key_ciphertext: encryptSecret(key), status, priority })
