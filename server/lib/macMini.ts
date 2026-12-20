@@ -48,7 +48,25 @@ export const getMacMiniConnection = async (supabase: SupabaseLike | null): Promi
   return pausedCache?.paused ? null : { baseUrl: macMiniBaseUrl(), apiKey }
 }
 
-const request = async (url: string, init: RequestInit, timeoutMs: number) => {
+/**
+ * The gateway answers 429 right away when all its slots are taken. A slot is usually free again within a
+ * few seconds, so waiting for one beats spending the cloud quota.
+ */
+export const retryWhileBusy = async <T extends { status: number }>(call: () => Promise<T>, maxWaitMs: number): Promise<T> => {
+  const until = Date.now() + maxWaitMs
+  for (;;) {
+    const result = await call()
+    // Spread out, so that waiting requests do not all come back at the same moment.
+    const pause = 500 + Math.random() * 500
+    if (result.status !== 429 || Date.now() + pause > until) return result
+    await new Promise((r) => setTimeout(r, pause))
+  }
+}
+const VOICE_BUSY_WAIT_MS = 4_000
+
+const request = (url: string, init: RequestInit, timeoutMs: number) => retryWhileBusy(() => requestOnce(url, init, timeoutMs), VOICE_BUSY_WAIT_MS)
+
+const requestOnce = async (url: string, init: RequestInit, timeoutMs: number) => {
   const controller = new AbortController()
   const t = setTimeout(() => controller.abort(), timeoutMs)
   try {

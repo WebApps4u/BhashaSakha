@@ -1,5 +1,5 @@
 import { decryptSecret } from './cryptoVault.js'
-import { MAC_MINI_PROVIDER_KEY, isMacMiniProvider, macMiniApiKey, macMiniAvailable, macMiniBaseUrl, noteMacMiniFailure, noteMacMiniSuccess } from './macMini.js'
+import { MAC_MINI_PROVIDER_KEY, isMacMiniProvider, macMiniApiKey, macMiniAvailable, macMiniBaseUrl, noteMacMiniFailure, noteMacMiniSuccess, retryWhileBusy } from './macMini.js'
 
 type SupabaseLike = {
   from: (table: string) => any
@@ -81,6 +81,9 @@ const PROVIDER_TIMEOUT_MS = 35_000
 const REQUEST_BUDGET_MS = 54_000
 // The self-hosted model must answer quickly or hand over while the fallback still has time to run.
 const SELF_HOSTED_TIMEOUT_MS = 12_000
+// How long to wait for a free slot before the cloud answers, and when there is no cloud to turn to.
+const SELF_HOSTED_BUSY_WAIT_MS = 5_000
+const SELF_HOSTED_BUSY_WAIT_ONLY_MS = 12_000
 const SELF_HOSTED_LONG_TIMEOUT_MS = 25_000
 const SELF_HOSTED_MAX_TOKENS = 3000
 
@@ -668,13 +671,14 @@ export const runModelRequest = async ({
       let callResult: { status: number; ok: boolean; raw: string; content: string } | null = null
       for (let k = 0; k < candidates.length; k++) {
         const candidate = candidates[k]
-        const result =
+        const callOnce = async () =>
           provider.auth_type === 'google'
             ? await callGeminiGenerateContent({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText, generation, timeoutMs })
             : await callOpenAiChatCompletions({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText, generation, selfHosted, timeoutMs }).catch((err) => {
                 if (!selfHosted) throw err
                 return { status: 0, ok: false, raw: 'timeout', content: '' }
               })
+        const result = selfHosted ? await retryWhileBusy(callOnce, paidBlocked ? SELF_HOSTED_BUSY_WAIT_ONLY_MS : SELF_HOSTED_BUSY_WAIT_MS) : await callOnce()
         // A cut-off or non-JSON answer from the self-hosted model is a failure: let the fallback answer.
         if (selfHosted && result.ok && !extractJsonObject(result.content)) {
           lastError = { status: 502, code: 'self_hosted_bad_output' }
