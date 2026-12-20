@@ -656,6 +656,7 @@ export const runModelRequest = async ({
         lastError = lastError ?? { status: 504, code: 'timeout' }
         break
       }
+      const cloudNext = prioritizedAttempts.slice(i + 1).some((a) => availability.available.has(a.providerKey) && a.providerKey !== MAC_MINI_PROVIDER_KEY)
       const longTask = (generation.thinkingBudget ?? 0) > 0
       const timeoutMs = Math.min(selfHosted ? (longTask ? SELF_HOSTED_LONG_TIMEOUT_MS : SELF_HOSTED_TIMEOUT_MS) : PROVIDER_TIMEOUT_MS, timeLeft())
       const [mappedName, candidates] = await Promise.all([
@@ -681,7 +682,7 @@ export const runModelRequest = async ({
                 if (!selfHosted) throw err
                 return { status: 0, ok: false, raw: 'timeout', content: '' }
               })
-        const result = selfHosted ? await retryWhileBusy(callOnce, paidBlocked ? SELF_HOSTED_BUSY_WAIT_ONLY_MS : SELF_HOSTED_BUSY_WAIT_MS) : await callOnce()
+        const result = selfHosted ? await retryWhileBusy(callOnce, paidBlocked || !cloudNext ? SELF_HOSTED_BUSY_WAIT_ONLY_MS : SELF_HOSTED_BUSY_WAIT_MS) : await callOnce()
         // A cut-off or non-JSON answer from the self-hosted model is a failure: let the fallback answer.
         if (selfHosted && result.ok && !extractJsonObject(result.content)) {
           lastError = { status: 502, code: 'self_hosted_bad_output' }
