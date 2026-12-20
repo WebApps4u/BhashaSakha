@@ -1,5 +1,5 @@
 import { decryptSecret } from './cryptoVault.js'
-import { isMacMiniProvider, macMiniApiKey, macMiniAvailable, macMiniBaseUrl, noteMacMiniFailure, noteMacMiniSuccess } from './macMini.js'
+import { MAC_MINI_PROVIDER_KEY, isMacMiniProvider, macMiniApiKey, macMiniAvailable, macMiniBaseUrl, noteMacMiniFailure, noteMacMiniSuccess } from './macMini.js'
 
 type SupabaseLike = {
   from: (table: string) => any
@@ -85,6 +85,20 @@ const SELF_HOSTED_LONG_TIMEOUT_MS = 25_000
 const SELF_HOSTED_MAX_TOKENS = 3000
 
 const nowIso = () => new Date().toISOString()
+
+// Routing settings are the same for everyone and rarely change, but each lookup is a round trip to the
+// database. Successful lookups are reused for a short while, so an admin change takes up to this long to apply.
+const CONFIG_TTL_MS = 20_000
+const configCache = new Map<string, { at: number; value: Promise<unknown> }>()
+const cachedConfig = <T>(key: string, load: () => Promise<T>): Promise<T> => {
+  const hit = configCache.get(key)
+  if (hit && Date.now() - hit.at < CONFIG_TTL_MS) return hit.value as Promise<T>
+  if (configCache.size > 500) configCache.clear()
+  const value = load()
+  configCache.set(key, { at: Date.now(), value })
+  value.catch(() => configCache.delete(key))
+  return value
+}
 
 const clampAttempts = (n: unknown) => {
   const num = typeof n === 'number' && Number.isFinite(n) ? Math.trunc(n) : 1
@@ -287,13 +301,6 @@ const resolveRoutingPolicy = async (supabase: SupabaseLike, modelPk: string): Pr
   if (error) throw new Error(error.message || 'Failed to load routing policy')
   if (!data || (data as any).status !== 'active') throw new Error('Routing policy not configured')
   return data as RoutingPolicyRow
-}
-
-const resolveProviderByKey = async (supabase: SupabaseLike, providerKey: string): Promise<Provider> => {
-  const { data, error } = await supabase.from('ai_providers').select('*').eq('key', providerKey).maybeSingle()
-  if (error) throw new Error(error.message || 'Failed to load provider')
-  if (!data || (data as any).status !== 'active') throw new Error('Provider not available')
-  return data as Provider
 }
 
 const pickProviderKey = async (supabase: SupabaseLike, providerId: string, providerKey: string): Promise<ProviderKey> => {
@@ -551,6 +558,8 @@ export const runModelRequest = async ({
   unitCounts,
   generation = {},
   selfHostedOnly = false,
+  noSelfHosted = false,
+  allowedModels,
 }: {
   supabase: SupabaseLike
   userId: string
@@ -560,12 +569,19 @@ export const runModelRequest = async ({
   generation?: ModelGenerationOptions
   /** The plan's limit for paid providers is used up: only the free self-hosted model may answer. */
   selfHostedOnly?: boolean
+  /** The self-hosted model is not accurate enough for this task: never use its answer, whatever the route says. */
+  noSelfHosted?: boolean
+  /** Already loaded by the caller for this same request. */
+  allowedModels?: AllowedModel[]
 }) => {
-  const requestedModel = await resolveModelRow(supabase, requestedModelId)
-  const policyRow = await resolveRoutingPolicy(supabase, requestedModel.id)
+  const loadModel = (id: string) => cachedConfig(`model:${id}`, () => resolveModelRow(supabase, id))
+  const loadPolicy = (pk: string) => cachedConfig(`policy:${pk}`, () => resolveRoutingPolicy(supabase, pk))
+  const [{ requestedModel, policyRow }, allowed] = await Promise.all([
+    loadModel(requestedModelId).then(async (m) => ({ requestedModel: m, policyRow: await loadPolicy(m.id) })),
+    allowedModels ?? getAllowedModelsForUser(supabase, userId),
+  ])
   const policy = (policyRow.policy ?? {}) as RoutingPolicy
 
-  const allowed = await getAllowedModelsForUser(supabase, userId)
   // The self-hosted model is free and unmetered, so "not in this plan" has to be checked up front.
   if (!allowed.some((m) => m.model_id === requestedModelId)) throw new Error('model_not_allowed')
   const remaining = allowed.find((m) => m.model_id === requestedModelId)?.remaining_requests
@@ -580,8 +596,8 @@ export const runModelRequest = async ({
     }
   }
 
-  const effectiveModel = effectiveModelId === requestedModelId ? requestedModel : await resolveModelRow(supabase, effectiveModelId)
-  const effectivePolicyRow = effectiveModelId === requestedModelId ? policyRow : await resolveRoutingPolicy(supabase, effectiveModel.id)
+  const effectiveModel = effectiveModelId === requestedModelId ? requestedModel : await loadModel(effectiveModelId)
+  const effectivePolicyRow = effectiveModelId === requestedModelId ? policyRow : await loadPolicy(effectiveModel.id)
   const effectivePolicy = (effectivePolicyRow.policy ?? {}) as RoutingPolicy
 
   const effectiveRemaining = allowed.find((m) => m.model_id === effectiveModelId)?.remaining_requests
@@ -589,12 +605,13 @@ export const runModelRequest = async ({
   const startedAt = Date.now()
   const timeLeft = () => REQUEST_BUDGET_MS - (Date.now() - startedAt)
 
-  const attempts = buildAttemptsFromPolicy(effectivePolicy)
+  const attempts = buildAttemptsFromPolicy(effectivePolicy).filter((a) => !(noSelfHosted && a.providerKey === MAC_MINI_PROVIDER_KEY))
   if (!attempts.length) throw new Error('Routing policy has no providers')
 
   const attemptProviderKeys = attempts.map((a) => a.providerKey)
-  const attemptProviders = await resolveActiveProvidersByKey(supabase, attemptProviderKeys)
-  const availability = await resolveProviderKeysAvailability(supabase, attemptProviders)
+  const availability = await cachedConfig(`providers:${attemptProviderKeys.join(',')}`, async () =>
+    resolveProviderKeysAvailability(supabase, await resolveActiveProvidersByKey(supabase, attemptProviderKeys)),
+  )
   const prioritizedAttempts = attempts
     .filter((a) => availability.byKey.has(a.providerKey))
     .sort((a, b) => (availability.available.has(a.providerKey) === availability.available.has(b.providerKey) ? 0 : availability.available.has(a.providerKey) ? -1 : 1))
@@ -612,7 +629,7 @@ export const runModelRequest = async ({
         missingKeyProviders.push(attempt.providerKey)
         continue
       }
-      const provider = await resolveProviderByKey(supabase, attempt.providerKey)
+      const provider = availability.byKey.get(attempt.providerKey)!
       const selfHosted = isMacMiniProvider(provider)
       if (paidBlocked && !selfHosted) {
         skippedPaid = true
@@ -628,9 +645,11 @@ export const runModelRequest = async ({
       }
       const longTask = (generation.thinkingBudget ?? 0) > 0
       const timeoutMs = Math.min(selfHosted ? (longTask ? SELF_HOSTED_LONG_TIMEOUT_MS : SELF_HOSTED_TIMEOUT_MS) : PROVIDER_TIMEOUT_MS, timeLeft())
-      const mapping = await resolveProviderModelName(supabase, effectiveModel.id, provider.id)
+      const [mapping, candidates] = await Promise.all([
+        cachedConfig(`mapping:${effectiveModel.id}:${provider.id}`, () => resolveProviderModelName(supabase, effectiveModel.id, provider.id)),
+        providerKeyCandidates(supabase, provider),
+      ])
       if (!mapping) throw new Error('Model not mapped to provider')
-      const candidates = await providerKeyCandidates(supabase, provider)
       if (!candidates.length) throw new Error(`No active API key configured for provider: ${provider.key}`)
 
       const baseUrl = selfHosted ? macMiniBaseUrl() : provider.base_url || (provider.key === 'gemini' ? 'https://generativelanguage.googleapis.com' : 'https://api.openai.com/v1')
@@ -675,22 +694,24 @@ export const runModelRequest = async ({
         break
       }
 
-      if (pkey) await supabase.from('ai_provider_keys').update({ last_used_at: nowIso() }).eq('id', pkey.id)
-
       const parsedJson = extractJsonObject(callResult.content)
 
       const outputUnits = callResult.content.length
 
-      const { error: meterErr } = await supabase.rpc('ai_meter_model_request', {
-        uid: userId,
-        model_pk: effectiveModel.id,
-        // Answers from the owner's own machine do not use up the user's monthly allowance.
-        input_units: selfHosted ? 0 : unitCounts.inputUnits,
-        output_units: selfHosted ? 0 : outputUnits,
-        request_inc: selfHosted ? 0 : 1,
-      })
-      // At zero cost a "quota exceeded" answer only means the paid allowance is already spent.
-      if (meterErr && !(selfHosted && (meterErr.message ?? '').includes('quota_exceeded'))) {
+      // Answers from the owner's own machine do not use up the user's monthly allowance, so they are not metered.
+      const [{ error: meterErr }] = await Promise.all([
+        selfHosted
+          ? { error: null }
+          : supabase.rpc('ai_meter_model_request', {
+              uid: userId,
+              model_pk: effectiveModel.id,
+              input_units: unitCounts.inputUnits,
+              output_units: outputUnits,
+              request_inc: 1,
+            }),
+        pkey ? supabase.from('ai_provider_keys').update({ last_used_at: nowIso() }).eq('id', pkey.id) : null,
+      ])
+      if (meterErr) {
         if ((meterErr.message ?? '').includes('quota_exceeded')) throw new Error('quota_exceeded')
         if ((meterErr.message ?? '').includes('model_not_allowed')) throw new Error('model_not_allowed')
         throw new Error(meterErr.message || 'meter_failed')

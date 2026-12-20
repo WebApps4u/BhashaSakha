@@ -162,6 +162,8 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       requestedModelId: 'translate_lite',
       promptText,
       unitCounts: { inputUnits, outputUnits: 0 },
+      // Bank form with amounts and dates: the self-hosted model mixes up weekdays in Indian languages.
+      noSelfHosted: true,
     })
 
     const formJson = modelResult.output_json

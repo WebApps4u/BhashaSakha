@@ -21,6 +21,37 @@ const getSupabaseServiceRoleKey = () => process.env.SUPABASE_SERVICE_ROLE_KEY ??
 const MAX_TARGETS_ABSOLUTE = 20
 const MAX_TEXT_ABSOLUTE = 20000
 
+// Languages the Mac mini model (qwen3.5:9b) may translate INTO. In tests with days, dates and amounts it was
+// right for these, but swapped weekdays in Hindi, Tamil, Bengali, Punjabi and Malayalam ("Wednesday" became
+// "Tuesday") and got an amount wrong in Urdu, whatever the prompt said. A wrong day or amount is worse than a
+// "limit reached" message, so every other language is answered by the cloud model only.
+// Retest before adding a language or changing the model. Override with MACMINI_TRANSLATE_LANGS (comma separated).
+const MAC_MINI_LANGS = new Set(
+  (process.env.MACMINI_TRANSLATE_LANGS ?? 'en,es,fr')
+    .split(',')
+    .map((l) => l.trim().toLowerCase())
+    .filter(Boolean),
+)
+// Beyond this much output the Mac mini is too slow for a live conversation.
+const MAC_MINI_MAX_OUTPUT = 600
+const baseLang = (code: string) => code.toLowerCase().split('-')[0]
+// It reads Latin and Devanagari text well; from Tamil it turned "Wednesday, not Thursday" into "Wednesday or Thursday".
+const MAC_MINI_READS = /^[\u0000-\u024F\u0900-\u097F\u2000-\u206F\u20A0-\u20CF]*$/
+const macMiniSuits = (text: string, targets: string[]) =>
+  MAC_MINI_READS.test(text) &&
+  targets.every((t) => MAC_MINI_LANGS.has(baseLang(t))) && text.length * targets.length <= MAC_MINI_MAX_OUTPUT
+
+const SCRIPT_NOTES: Record<string, string> = { pa: ' in Gurmukhi script', ur: ' in Urdu (Nastaliq) script' }
+const languageNames = new Intl.DisplayNames(['en'], { type: 'language' })
+/** "pa" -> "Punjabi in Gurmukhi script": a bare code is sometimes answered in the wrong language or script. */
+const describeLang = (code: string) => {
+  try {
+    return (languageNames.of(code) ?? code) + (SCRIPT_NOTES[baseLang(code)] ?? '')
+  } catch {
+    return code
+  }
+}
+
 const isStringArray = (value: unknown): value is string[] =>
   Array.isArray(value) && value.every((v) => typeof v === 'string')
 
@@ -236,8 +267,16 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       })
     }
 
+    const requestedModelId = typeof (req.body as any)?.model_id === 'string' ? String((req.body as any).model_id).trim() : null
+    const resolving = supabaseAdmin ? resolveRequestedModelId({ supabase: supabaseAdmin as any, userId: v.userId, requestedModelId }) : null
+    // Awaited below; an early "too large" answer must not leave an unhandled rejection behind.
+    resolving?.catch(() => undefined)
+
     if (supabaseAdmin && v.userId) {
-      const ent = await getEntitlement(supabaseAdmin, v.userId)
+      const [ent, { data: usageRow }] = await Promise.all([
+        getEntitlement(supabaseAdmin, v.userId),
+        supabaseAdmin.from('usage_months').select('requests_used,chars_used').eq('user_id', v.userId).eq('month', month).maybeSingle(),
+      ])
       const requestLimit = ent.requestLimit
       const charLimit = ent.charLimit
       const perReqCharLimit = ent.perReqCharLimit
@@ -251,13 +290,6 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         res.status(400).json({ success: false, error: 'Too many target languages for your plan', code: 'too_many_targets', limit: maxTargets })
         return
       }
-
-      const { data: usageRow } = await supabaseAdmin
-        .from('usage_months')
-        .select('requests_used,chars_used')
-        .eq('user_id', v.userId)
-        .eq('month', month)
-        .maybeSingle()
 
       const requestsUsed = Number((usageRow as any)?.requests_used ?? 0)
       const charsUsed = Number((usageRow as any)?.chars_used ?? 0)
@@ -289,18 +321,19 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       'You are a translation engine. ' +
       'Task: detect the input language and translate the text into each requested target language code. ' +
       'Return ONLY valid JSON (no markdown) with keys: ' +
-      'detected_language (BCP-47 like "en", "es", "hi") and translations (object mapping target language code -> translated text).'
+      'detected_language (BCP-47 like "en", "es", "hi") and translations (object mapping target language code -> translated text). ' +
+      'Keep every day, date, number, name and negation exactly as in the input. ' +
+      `Target languages: ${targets.map((t) => `${t} = ${describeLang(t)}`).join('; ')}.`
 
     const promptText =
       prompt + '\n\nINPUT: ' + JSON.stringify({ text, targets }) + '\n\nOUTPUT JSON:'
 
-    if (!supabaseAdmin || !v.userId) {
+    if (!supabaseAdmin || !v.userId || !resolving) {
       res.status(500).json({ success: false, error: 'Supabase service client is not configured on the server' })
       return
     }
 
-    const requestedModelId = typeof (req.body as any)?.model_id === 'string' ? String((req.body as any).model_id).trim() : null
-    const resolved = await resolveRequestedModelId({ supabase: supabaseAdmin as any, userId: v.userId, requestedModelId })
+    const resolved = await resolving
 
     const inputUnits = promptText.length
     let modelResult: Awaited<ReturnType<typeof runModelRequest>>
@@ -312,6 +345,8 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         promptText,
         unitCounts: { inputUnits, outputUnits: 0 },
         selfHostedOnly: !!overLimit,
+        noSelfHosted: !macMiniSuits(text, targets),
+        allowedModels: resolved.allowed,
       })
     } catch (err) {
       const message = err instanceof Error ? err.message : 'Model request failed'
