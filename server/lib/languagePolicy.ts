@@ -42,4 +42,26 @@ export const getLanguagePolicy = async (supabase: SupabaseLike | null): Promise<
   return cache?.value ?? DEFAULTS
 }
 
+let cloudCache: { at: number; on: boolean } | null = null
+
+/**
+ * Whether the app may use Google at all: the Gemini switch on the admin "AI providers" page. It also covers
+ * the voice, listening and language detection routes, which read their Google key from the environment.
+ */
+export const cloudIsOn = async (supabase: SupabaseLike | null): Promise<boolean> => {
+  if (cloudCache && Date.now() - cloudCache.at < TTL_MS) return cloudCache.on
+  if (supabase) {
+    try {
+      const { data, error } = await supabase.from('ai_providers').select('key,status').eq('key', 'gemini').maybeSingle()
+      if (!error) {
+        cloudCache = { at: Date.now(), on: !data || (data as any).status === 'active' }
+        return cloudCache.on
+      }
+    } catch {
+      // keep the last known state
+    }
+  }
+  return cloudCache?.on ?? true
+}
+
 export const usesMacMini = (policy: LanguagePolicy, lang: string) => policy[baseLang(lang)] === 'macmini'

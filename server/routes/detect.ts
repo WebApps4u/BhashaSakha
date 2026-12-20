@@ -1,6 +1,7 @@
 import { Router, type Request, type Response } from 'express'
 import multer from 'multer'
 import { createClient } from '@supabase/supabase-js'
+import { cloudIsOn } from '../lib/languagePolicy.js'
 
 const router = Router()
 const upload = multer({ storage: multer.memoryStorage(), limits: { fileSize: 4 * 1024 * 1024 } }) // 4MB limit
@@ -108,6 +109,11 @@ router.post('/', upload.single('audio'), async (req: Request, res: Response): Pr
       return
     }
 
+    const serviceKey = (process.env.SUPABASE_SERVICE_ROLE_KEY ?? '').trim()
+    if (!(await cloudIsOn(serviceKey ? createClient(getSupabaseUrl(), serviceKey, { auth: { persistSession: false, autoRefreshToken: false } }) : null))) {
+      res.status(503).json({ success: false, error: 'Language detection is switched off. Please choose the language yourself.' })
+      return
+    }
     const apiKey = getGeminiApiKey()
     if (!apiKey) {
       res.status(500).json({ success: false, error: 'API Key missing on server' })

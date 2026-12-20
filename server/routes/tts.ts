@@ -1,7 +1,7 @@
 import { Router, type Request, type Response } from 'express'
 import crypto from 'crypto'
 import { createClient } from '@supabase/supabase-js'
-import { getLanguagePolicy, usesMacMini } from '../lib/languagePolicy.js'
+import { cloudIsOn, getLanguagePolicy, usesMacMini } from '../lib/languagePolicy.js'
 import { getMacMiniConnection, macMiniVoiceFor, synthMacMini } from '../lib/macMini.js'
 
 const router = Router()
@@ -392,8 +392,9 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       return
     }
 
-    const geminiKey = getGeminiApiKey()
-    const googleTtsKey = getGoogleTtsApiKey()
+    const cloudOn = await cloudIsOn(getSupabaseServiceRoleKey() ? adminClient() : null)
+    const geminiKey = cloudOn ? getGeminiApiKey() : ''
+    const googleTtsKey = cloudOn ? getGoogleTtsApiKey() : ''
 
     const text = typeof (req.body as any)?.text === 'string' ? String((req.body as any).text) : ''
     const lang = normalizeLang(typeof (req.body as any)?.lang === 'string' ? String((req.body as any).lang) : '')
@@ -503,6 +504,11 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
 
     if (stylePrompt && (await tryMacMini())) return
 
+    if (!cloudOn) {
+      // The app speaks with the browser's own voice instead.
+      res.status(503).json({ success: false, error: 'No server voice is available for this text right now.' })
+      return
+    }
     if (!googleTtsKey) {
       res.status(500).json({ success: false, error: 'No TTS provider configured on server (missing GEMINI_API_KEY/GOOGLE_API_KEY and GOOGLE_TTS_API_KEY)' })
       return

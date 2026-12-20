@@ -1,7 +1,7 @@
 import { Router, type NextFunction, type Request, type Response } from 'express'
 import multer from 'multer'
 import { createClient } from '@supabase/supabase-js'
-import { getLanguagePolicy, usesMacMini } from '../lib/languagePolicy.js'
+import { cloudIsOn, getLanguagePolicy, usesMacMini } from '../lib/languagePolicy.js'
 import { getMacMiniConnection, macMiniAvailable, transcribeMacMini } from '../lib/macMini.js'
 
 // Speech to text: the Mac mini first, Gemini for a clip the Mac mini could not handle.
@@ -147,7 +147,7 @@ router.post('/', requireUser, receive, async (req: Request, res: Response): Prom
       res.status(200).json({ success: true, text: own.text, language: own.language, provider: 'macmini' })
       return
     }
-    const text = await transcribeGemini(file.buffer, file.mimetype, language)
+    const text = (await cloudIsOn(supabase)) ? await transcribeGemini(file.buffer, file.mimetype, language) : null
     if (text != null) {
       res.status(200).json({ success: true, text, language: null, provider: 'gemini' })
       return

@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from 'express'
 import { createClient } from '@supabase/supabase-js'
+import { cloudIsOn } from '../lib/languagePolicy.js'
 import { askMacMini, getMacMiniConnection } from '../lib/macMini.js'
 
 const router = Router()
@@ -105,11 +106,15 @@ Rules:
 Text:
 """${text}"""`
 
-/** The Mac mini first; null when it is unavailable or its answer is not a language code. */
-const detectWithMacMini = async (text: string) => {
+const serviceClient = () => {
   const url = getSupabaseUrl()
   const key = getSupabaseServiceRoleKey()
-  const conn = await getMacMiniConnection(url && key ? createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } }) : null)
+  return url && key ? createClient(url, key, { auth: { persistSession: false, autoRefreshToken: false } }) : null
+}
+
+/** The Mac mini first; null when it is unavailable or its answer is not a language code. */
+const detectWithMacMini = async (text: string) => {
+  const conn = await getMacMiniConnection(serviceClient())
   if (!conn) return null
   const answer = await askMacMini({ conn, prompt: buildPrompt(text.slice(0, 1500)), maxTokens: 12 })
   return answer && /^[a-z]{2,3}(-[A-Za-z]{2,4})?$/.test(answer) ? answer : null
@@ -190,6 +195,10 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       return
     }
 
+    if (!(await cloudIsOn(serviceClient()))) {
+      res.status(503).json({ success: false, error: 'Language detection is busy right now. Please choose the language yourself.' })
+      return
+    }
     const apiKey = getGeminiApiKey()
     if (!apiKey) {
       res.status(500).json({ success: false, error: 'API key missing on server' })

@@ -40,6 +40,12 @@ const inOrder = (text: string, table: Array<[RegExp, string]>) =>
     .map((x) => x.id)
     .join(' ')
 
+const HINDI_DAY: Record<string, string> = { mon: 'सोमवार', tue: 'मंगलवार', wed: 'बुधवार', thu: 'गुरुवार', fri: 'शुक्रवार', sat: 'शनिवार', sun: 'रविवार' }
+
+/** "on Wednesday" -> "on बुधवार". The Mac mini model mixes up day names, but copies one that is already translated. */
+export const withHindiDays = (text: string) =>
+  text.replace(/\b(mon|tue|wed|thu|fri|sat|sun)(?:s|nes|rs|ur)?days?\b/giu, (m, d: string) => HINDI_DAY[d.toLowerCase()] ?? m)
+
 export const mentionsWeekday = (text: string) => inOrder(text, DAYS) !== ''
 
 const numbersIn = (text: string): string[] =>

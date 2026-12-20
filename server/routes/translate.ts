@@ -1,8 +1,8 @@
 import { Router, type Request, type Response } from 'express'
 import { createClient } from '@supabase/supabase-js'
 import { resolveRequestedModelId, runModelRequest } from '../lib/aiModelLayer.js'
-import { baseLang, getLanguagePolicy, usesMacMini, type LanguagePolicy } from '../lib/languagePolicy.js'
-import { keepsFacts, mentionsWeekday } from '../lib/translationCheck.js'
+import { baseLang, cloudIsOn, getLanguagePolicy, usesMacMini, type LanguagePolicy } from '../lib/languagePolicy.js'
+import { keepsFacts, mentionsWeekday, withHindiDays } from '../lib/translationCheck.js'
 
 type TranslateRequestBody = {
   text?: unknown
@@ -27,9 +27,10 @@ const MAX_TEXT_ABSOLUTE = 20000
 const MAC_MINI_MAX_OUTPUT = 600
 // It reads Latin and Devanagari text well; from Tamil it turned "Wednesday, not Thursday" into "Wednesday or Thursday".
 const MAC_MINI_READS = /^[\u0000-\u024F\u0900-\u097F\u2000-\u206F\u20A0-\u20CF]*$/
+const macMiniKnows = (text: string, targets: string[], policy: LanguagePolicy) =>
+  MAC_MINI_READS.test(text) && targets.every((t) => usesMacMini(policy, t))
 const macMiniSuits = (text: string, targets: string[], policy: LanguagePolicy) =>
-  MAC_MINI_READS.test(text) &&
-  targets.every((t) => usesMacMini(policy, t)) && text.length * targets.length <= MAC_MINI_MAX_OUTPUT
+  macMiniKnows(text, targets, policy) && text.length * targets.length <= MAC_MINI_MAX_OUTPUT
 
 const SCRIPT_NOTES: Record<string, string> = { pa: ' in Gurmukhi script' }
 const languageNames = new Intl.DisplayNames(['en'], { type: 'language' })
@@ -311,6 +312,7 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
     // became "close", "fever" became "headache". Asked to correct the sentence first, it gets them right.
     const sourceLang = typeof (req.body as any)?.source_lang === 'string' ? baseLang(String((req.body as any).source_lang)) : ''
     const spokenHindi = sourceLang === 'hi' && /[\u0900-\u097F]/.test(text) && targets.length === 1 && baseLang(targets[0]) === 'en'
+    const daysFilledIn = targets.every((t) => baseLang(t) === 'hi') && withHindiDays(text) !== text
     const spokenHindiPrompt =
       'You translate spoken Hindi to English. The Hindi was written down by speech recognition and has spelling mistakes ' +
       '(for example ख written as क, भ as ब, ध as द). Return ONLY valid JSON with keys in this order: ' +
@@ -325,20 +327,25 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       // Do not ask to keep anything "exactly as in the input": the model then returns the text untranslated.
       `Write each translation fully in its target language and script: ${targets.map((t) => `${t} = ${describeLang(t)}`).join('; ')}. ` +
       'Do not leave anything out or change its meaning. ' +
-      'The text was written down by speech recognition, so a word may be misspelled as a similar-sounding one: translate what the speaker most likely said.'
+      'The text was written down by speech recognition, so a word may be misspelled as a similar-sounding one: translate what the speaker most likely said.' +
+      (daysFilledIn ? ' Hindi day names in the text are already translated: keep them.' : '')
 
     const promptText =
-      prompt + '\n\nINPUT: ' + JSON.stringify({ text, targets }) + '\n\nOUTPUT JSON:'
+      prompt + '\n\nINPUT: ' + JSON.stringify({ text: daysFilledIn ? withHindiDays(text) : text, targets }) + '\n\nOUTPUT JSON:'
 
     if (!supabaseAdmin || !v.userId || !resolving) {
       res.status(500).json({ success: false, error: 'Supabase service client is not configured on the server' })
       return
     }
 
-    const [resolved, policy] = await Promise.all([resolving, getLanguagePolicy(supabaseAdmin as any)])
-    // The Mac mini model usually gets weekdays wrong in Hindi, so those sentences go to the cloud model
+    const [resolved, policy, cloudOn] = await Promise.all([resolving, getLanguagePolicy(supabaseAdmin as any), cloudIsOn(supabaseAdmin as any)])
+    if (!cloudOn && !macMiniKnows(text, targets, policy)) {
+      res.status(503).json({ success: false, error: 'This language is not available right now. Please use English or Hindi.', code: 'language_unavailable' })
+      return
+    }
+    // The Mac mini model mixes up weekdays unless they are filled in beforehand; otherwise the cloud answers
     // first. When it is down or the user is over the limit, the check below decides if the Mac mini may answer.
-    const weekdayRisk = targets.some((t) => baseLang(t) !== 'en') && mentionsWeekday(text)
+    const weekdayRisk = !daysFilledIn && targets.some((t) => baseLang(t) !== 'en') && mentionsWeekday(text)
     // Other Devanagari text (Marathi, several targets, unknown source) does not get the correction step.
     const uncorrectedSource = !spokenHindi && /[\u0900-\u097F]/.test(text)
     const factsKept = (json: any) => {
@@ -357,7 +364,8 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         promptText,
         unitCounts: { inputUnits, outputUnits: 0 },
         selfHostedOnly: !!overLimit,
-        noSelfHosted: !macMiniSuits(text, targets, policy),
+        // Without the cloud a long text is slow, but better than none.
+        noSelfHosted: cloudOn && !macMiniSuits(text, targets, policy),
         selfHostedLast: weekdayRisk || uncorrectedSource,
         acceptSelfHosted: factsKept,
         allowedModels: resolved.allowed,
@@ -371,6 +379,15 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       }
       if (message === 'quota_exceeded') {
         res.status(429).json({ success: false, error: 'Model quota exceeded', code: 'quota_exceeded' })
+        return
+      }
+      if (!cloudOn) {
+        const doubtful = message === 'self_hosted_failed_check' || message === 'self_hosted_bad_output'
+        res.status(503).json({
+          success: false,
+          error: doubtful ? 'This sentence could not be translated reliably. Please say it again in other words.' : 'Translation is busy right now. Please try again in a moment.',
+          code: message,
+        })
         return
       }
       const status = err && typeof (err as any).httpStatus === 'number' ? (err as any).httpStatus : 502

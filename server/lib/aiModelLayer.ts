@@ -1,5 +1,5 @@
 import { decryptSecret } from './cryptoVault.js'
-import { MAC_MINI_PROVIDER_KEY, isMacMiniProvider, macMiniApiKey, macMiniAvailable, macMiniBaseUrl, noteMacMiniFailure, noteMacMiniSuccess, retryWhileBusy } from './macMini.js'
+import { MAC_MINI_PROVIDER_KEY, isMacMiniProvider, macMiniApiKey, macMiniAvailable, macMiniBaseUrl, macMiniModel, noteMacMiniFailure, noteMacMiniSuccess, retryWhileBusy } from './macMini.js'
 
 type SupabaseLike = {
   from: (table: string) => any
@@ -615,6 +615,8 @@ export const runModelRequest = async ({
   const timeLeft = () => REQUEST_BUDGET_MS - (Date.now() - startedAt)
 
   const attempts = buildAttemptsFromPolicy(effectivePolicy).filter((a) => !(noSelfHosted && a.providerKey === MAC_MINI_PROVIDER_KEY))
+  // A route without the Mac mini still has it as the last resort, so a feature keeps working when the cloud is off.
+  if (!noSelfHosted && macMiniApiKey() && !attempts.some((a) => a.providerKey === MAC_MINI_PROVIDER_KEY)) attempts.push({ providerKey: MAC_MINI_PROVIDER_KEY })
   if (!attempts.length) throw new Error('Routing policy has no providers')
 
   const attemptProviderKeys = attempts.map((a) => a.providerKey)
@@ -656,10 +658,11 @@ export const runModelRequest = async ({
       }
       const longTask = (generation.thinkingBudget ?? 0) > 0
       const timeoutMs = Math.min(selfHosted ? (longTask ? SELF_HOSTED_LONG_TIMEOUT_MS : SELF_HOSTED_TIMEOUT_MS) : PROVIDER_TIMEOUT_MS, timeLeft())
-      const [mapping, candidates] = await Promise.all([
+      const [mappedName, candidates] = await Promise.all([
         cachedConfig(`mapping:${effectiveModel.id}:${provider.id}`, () => resolveProviderModelName(supabase, effectiveModel.id, provider.id)),
         providerKeyCandidates(supabase, provider),
       ])
+      const mapping = mappedName ?? (selfHosted ? macMiniModel() : null)
       if (!mapping) throw new Error('Model not mapped to provider')
       if (!candidates.length) throw new Error(`No active API key configured for provider: ${provider.key}`)
 

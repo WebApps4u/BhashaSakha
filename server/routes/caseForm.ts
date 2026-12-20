@@ -1,5 +1,6 @@
 import { Router, type Request, type Response } from 'express'
 import { createClient } from '@supabase/supabase-js'
+import { cloudIsOn } from '../lib/languagePolicy.js'
 import { runModelRequest } from '../lib/aiModelLayer.js'
 
 const router = Router()
@@ -58,6 +59,12 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
     const supabaseAdmin = serviceClient()
     if (!supabaseAdmin) {
       res.status(500).json({ success: false, error: 'Supabase service client is not configured on the server' })
+      return
+    }
+
+    // Checked by the cloud model only, see noSelfHosted below.
+    if (!(await cloudIsOn(supabaseAdmin as any))) {
+      res.status(503).json({ success: false, error: 'The case form is not available while cloud AI is switched off.' })
       return
     }
 
