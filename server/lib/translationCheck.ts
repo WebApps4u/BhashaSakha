@@ -77,6 +77,10 @@ export const keepsFacts = (source: string, target: unknown, lang: string) => {
     got.splice(i, 1)
   }
 
+  // A letter from a third alphabet that the source does not have is a slip of the model ("пост ऑफिस").
+  const strange = CHECKED.has(lang) ? t.match(/(?![\p{Script=Latin}\p{Script=Devanagari}])\p{L}/gu) : null
+  if (strange?.some((c) => !s.includes(c))) return false
+
   // Day names and "not" can only be compared in the languages listed above.
   if (!CHECKED.has(lang)) return !mentionsWeekday(s) && inOrder(s, MONTHS) === '' && inOrder(s, WHEN) === '' && !negated(s)
   if (lang === 'hi' && !/[\u0900-\u097F]/.test(t)) return false

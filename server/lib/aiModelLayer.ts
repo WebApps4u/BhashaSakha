@@ -85,6 +85,8 @@ const SELF_HOSTED_TIMEOUT_MS = 12_000
 const SELF_HOSTED_BUSY_WAIT_MS = 5_000
 const SELF_HOSTED_BUSY_WAIT_ONLY_MS = 12_000
 const SELF_HOSTED_LONG_TIMEOUT_MS = 25_000
+// With no cloud to hand over to, a long answer may use nearly the whole request.
+const SELF_HOSTED_LONG_TIMEOUT_ONLY_MS = 50_000
 const SELF_HOSTED_MAX_TOKENS = 3000
 
 const nowIso = () => new Date().toISOString()
@@ -564,6 +566,7 @@ export const runModelRequest = async ({
   noSelfHosted = false,
   selfHostedLast = false,
   acceptSelfHosted,
+  selfHostedNote = '',
   allowedModels,
 }: {
   supabase: SupabaseLike
@@ -580,6 +583,8 @@ export const runModelRequest = async ({
   selfHostedLast?: boolean
   /** Checks the self-hosted model's answer; when it returns false the next provider answers instead. */
   acceptSelfHosted?: (json: unknown) => boolean
+  /** Added to the prompt for the self-hosted model only, which writes slowly and needs to be brief. */
+  selfHostedNote?: string
   /** Already loaded by the caller for this same request. */
   allowedModels?: AllowedModel[]
 }) => {
@@ -658,7 +663,7 @@ export const runModelRequest = async ({
       }
       const cloudNext = prioritizedAttempts.slice(i + 1).some((a) => availability.available.has(a.providerKey) && a.providerKey !== MAC_MINI_PROVIDER_KEY)
       const longTask = (generation.thinkingBudget ?? 0) > 0
-      const timeoutMs = Math.min(selfHosted ? (longTask ? SELF_HOSTED_LONG_TIMEOUT_MS : SELF_HOSTED_TIMEOUT_MS) : PROVIDER_TIMEOUT_MS, timeLeft())
+      const timeoutMs = Math.min(selfHosted ? (longTask ? (cloudNext ? SELF_HOSTED_LONG_TIMEOUT_MS : SELF_HOSTED_LONG_TIMEOUT_ONLY_MS) : SELF_HOSTED_TIMEOUT_MS) : PROVIDER_TIMEOUT_MS, timeLeft())
       const [mappedName, candidates] = await Promise.all([
         cachedConfig(`mapping:${effectiveModel.id}:${provider.id}`, () => resolveProviderModelName(supabase, effectiveModel.id, provider.id)),
         providerKeyCandidates(supabase, provider),
@@ -675,14 +680,23 @@ export const runModelRequest = async ({
       let callResult: { status: number; ok: boolean; raw: string; content: string } | null = null
       for (let k = 0; k < candidates.length; k++) {
         const candidate = candidates[k]
-        const callOnce = async () =>
+        const callOnce = async (gen = generation) =>
           provider.auth_type === 'google'
-            ? await callGeminiGenerateContent({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText, generation, timeoutMs })
-            : await callOpenAiChatCompletions({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText, generation, selfHosted, timeoutMs }).catch((err) => {
+            ? await callGeminiGenerateContent({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText, generation: gen, timeoutMs: Math.min(timeoutMs, timeLeft()) })
+            : await callOpenAiChatCompletions({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText: selfHosted ? promptText + selfHostedNote : promptText, generation: gen, selfHosted, timeoutMs: Math.min(timeoutMs, Math.max(1_000, timeLeft())) }).catch((err) => {
                 if (!selfHosted) throw err
                 return { status: 0, ok: false, raw: 'timeout', content: '' }
               })
-        const result = selfHosted ? await retryWhileBusy(callOnce, paidBlocked || !cloudNext ? SELF_HOSTED_BUSY_WAIT_ONLY_MS : SELF_HOSTED_BUSY_WAIT_MS) : await callOnce()
+        const busyWaitMs = paidBlocked || !cloudNext ? SELF_HOSTED_BUSY_WAIT_ONLY_MS : SELF_HOSTED_BUSY_WAIT_MS
+        let result = selfHosted ? await retryWhileBusy(() => callOnce(), busyWaitMs) : await callOnce()
+        // With no cloud to correct a doubtful answer, ask once more; a little variation avoids the same slip.
+        if (selfHosted && !cloudNext && !longTask && result.ok && timeLeft() > SELF_HOSTED_TIMEOUT_MS) {
+          const json = extractJsonObject(result.content)
+          if (!json || (acceptSelfHosted && !acceptSelfHosted(json))) {
+            const second = await retryWhileBusy(() => callOnce({ ...generation, temperature: 0.4 }), SELF_HOSTED_BUSY_WAIT_MS)
+            if (second.ok) result = second
+          }
+        }
         // A cut-off or non-JSON answer from the self-hosted model is a failure: let the fallback answer.
         if (selfHosted && result.ok && !extractJsonObject(result.content)) {
           lastError = { status: 502, code: 'self_hosted_bad_output' }

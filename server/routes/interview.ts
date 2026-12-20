@@ -2,6 +2,7 @@ import { Router, type Request, type Response } from 'express'
 import { createClient } from '@supabase/supabase-js'
 import multer from 'multer'
 import { runModelRequest } from '../lib/aiModelLayer.js'
+import { cloudIsOn } from '../lib/languagePolicy.js'
 import {
   DIFFICULTY_BASELINE,
   buildPanel,
@@ -27,6 +28,9 @@ import {
 import {
   DIRECTOR_ACTIONS,
   MISTAKE_TYPES,
+  SHORT_ANALYSIS_NOTE,
+  SHORT_EVALUATION_NOTE,
+  SHORT_SUMMARY_NOTE,
   buildAnalysisPrompt,
   buildDirectorPrompt,
   buildEvaluationPrompt,
@@ -276,6 +280,7 @@ router.post('/profiles/analyze', async (req: Request, res: Response): Promise<vo
         promptText,
         unitCounts: { inputUnits: promptText.length, outputUnits: 0 },
         generation: { temperature: 0.2, thinkingBudget: ANALYSIS_THINKING_BUDGET },
+        selfHostedNote: SHORT_ANALYSIS_NOTE,
       })
       analysis = result.output_json
     } catch (err) {
@@ -934,6 +939,7 @@ const evaluateThread = async ({
     promptText,
     unitCounts: { inputUnits: promptText.length, outputUnits: 0 },
     generation: { temperature: 0.2, thinkingBudget: EVALUATION_THINKING_BUDGET },
+    selfHostedNote: SHORT_EVALUATION_NOTE,
   })
   const out: any = result.output_json ?? {}
 
@@ -1012,10 +1018,14 @@ router.post('/sessions/:id/evaluate', async (req: Request, res: Response): Promi
     const done = new Map(((existingRows ?? []) as any[]).map((r) => [r.thread_id as string, r.feedback_json]))
     const pending = threads.map((t, i) => ({ t, q: i + 1 })).filter(({ t }) => !done.has(t.id))
 
+    // The owner's own server needs most of a request for one question; the page asks again for the next one.
+    const ownServerOnly = !(await cloudIsOn(supabase as any))
+    const concurrency = ownServerOnly ? 1 : EVALUATION_CONCURRENCY
     let failures = 0
-    for (let i = 0; i < pending.length; i += EVALUATION_CONCURRENCY) {
+    for (let i = 0; i < pending.length; i += concurrency) {
+      if (ownServerOnly && i > 0) break
       if (Date.now() - startedAt > EVALUATION_BUDGET_MS) break
-      const batch = pending.slice(i, i + EVALUATION_CONCURRENCY)
+      const batch = pending.slice(i, i + concurrency)
       const results = await Promise.allSettled(
         batch.map(({ t, q }) =>
           evaluateThread({ supabase, userId: v.userId, thread: t, qNumber: q, config, panel, analysis, resumeText: profile?.resume_text ?? null }),
@@ -1043,7 +1053,7 @@ router.post('/sessions/:id/evaluate', async (req: Request, res: Response): Promi
       res.status(200).json({ success: true, status: 'partial', evaluated: threads.length - remaining, total: threads.length, failures })
       return
     }
-    if (Date.now() - startedAt > EVALUATION_BUDGET_MS - 8_000) {
+    if (Date.now() - startedAt > EVALUATION_BUDGET_MS - 8_000 || (ownServerOnly && pending.length > 0)) {
       res.status(200).json({ success: true, status: 'partial', evaluated: threads.length, total: threads.length, failures: 0 })
       return
     }
@@ -1087,6 +1097,7 @@ router.post('/sessions/:id/evaluate', async (req: Request, res: Response): Promi
         promptText: summaryPrompt,
         unitCounts: { inputUnits: summaryPrompt.length, outputUnits: 0 },
         generation: { temperature: 0.3, thinkingBudget: EVALUATION_THINKING_BUDGET },
+        selfHostedNote: SHORT_SUMMARY_NOTE,
       })
       debrief = result.output_json ?? {}
     } catch (err) {

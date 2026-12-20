@@ -61,9 +61,14 @@ export default function InterviewReport() {
     evaluating.current = true
     setError(null)
     try {
-      for (let attempt = 0; attempt < 12; attempt++) {
+      let best = -1
+      let stuck = 0
+      for (let attempt = 0; attempt < 40; attempt++) {
         const r = await interviewApi<{ status: string; evaluated?: number; total?: number }>(`/sessions/${sessionId}/evaluate`, { body: {} })
         if (r.status === 'completed') break
+        stuck = (r.evaluated ?? 0) > best ? 0 : stuck + 1
+        best = Math.max(best, r.evaluated ?? 0)
+        if (stuck >= 4) throw new Error('Feedback is taking longer than usual. Please open this page again in a few minutes.')
         if (typeof r.total === 'number') setEvalProgress({ evaluated: r.evaluated ?? 0, total: r.total })
       }
       await load()

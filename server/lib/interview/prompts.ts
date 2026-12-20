@@ -102,6 +102,18 @@ export const buildAnalysisPrompt = (input: {
     '- If no resume is given, infer only from the job; if no job is given, recommend for the resume\'s most natural next role.',
   ].join('\n')
 
+/** The owner's own server writes about 25 tokens a second, so a full-length answer would not fit in one request. */
+export const SHORT_ANALYSIS_NOTE =
+  '\n\nLENGTH LIMIT (more important than the counts above): the whole JSON must stay under 2200 characters. Write it on one line without indentation. ' +
+  'At most 3 items in any list and at most 6 words per item. resume_claims: 3 or 4, source_quote at most 10 words. ' +
+  'recommendation_reasons: at most 6 words each. All summaries: one short sentence.'
+export const SHORT_EVALUATION_NOTE =
+  '\n\nLENGTH LIMIT (more important than the counts above): the whole JSON must stay under 2500 characters. Write it on one line without indentation. ' +
+  'At most 2 items in did_well, missing, mistakes, better_approach and why_stronger, one short sentence per text. stronger_answer: at most 70 words.'
+export const SHORT_SUMMARY_NOTE =
+  '\n\nLENGTH LIMIT (more important than the counts above): the whole JSON must stay under 2500 characters. Write it on one line without indentation. ' +
+  'At most 2 items per area list, 3 or 4 action_plan steps, 4 recommended_topics, one short sentence per text.'
+
 // ---------------------------------------------------------------------------
 // 2. Interview director: decides the single next interviewer utterance
 // ---------------------------------------------------------------------------
