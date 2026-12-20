@@ -559,6 +559,7 @@ export const runModelRequest = async ({
   generation = {},
   selfHostedOnly = false,
   noSelfHosted = false,
+  selfHostedLast = false,
   acceptSelfHosted,
   allowedModels,
 }: {
@@ -572,6 +573,8 @@ export const runModelRequest = async ({
   selfHostedOnly?: boolean
   /** The self-hosted model is not accurate enough for this task: never use its answer, whatever the route says. */
   noSelfHosted?: boolean
+  /** Ask the cloud first and keep the self-hosted model as the backup. */
+  selfHostedLast?: boolean
   /** Checks the self-hosted model's answer; when it returns false the next provider answers instead. */
   acceptSelfHosted?: (json: unknown) => boolean
   /** Already loaded by the caller for this same request. */
@@ -618,6 +621,8 @@ export const runModelRequest = async ({
   const prioritizedAttempts = attempts
     .filter((a) => availability.byKey.has(a.providerKey))
     .sort((a, b) => (availability.available.has(a.providerKey) === availability.available.has(b.providerKey) ? 0 : availability.available.has(a.providerKey) ? -1 : 1))
+
+  if (selfHostedLast) prioritizedAttempts.sort((a, b) => Number(a.providerKey === MAC_MINI_PROVIDER_KEY) - Number(b.providerKey === MAC_MINI_PROVIDER_KEY))
 
   let usedFallback = false
   let lastError: { status?: number; code: string; details?: string } | null = null
@@ -698,6 +703,8 @@ export const runModelRequest = async ({
 
       if (!callResult) {
         if (selfHosted) continue
+        // Whatever went wrong in the cloud, the self-hosted backup can still answer.
+        if (prioritizedAttempts.slice(i + 1).some((a) => a.providerKey === MAC_MINI_PROVIDER_KEY)) continue
         if (lastError?.status && isRetryableStatus(lastError.status)) continue
         break
       }

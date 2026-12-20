@@ -1,5 +1,5 @@
 // Small self-hosted models write fluent Hindi but sometimes change a fact: "Wednesday" became "Tuesday" in
-// testing. These checks compare the facts that matter most (days, months, numbers, "not") before such a
+// testing. These checks compare the facts that matter most (days, months, "tomorrow", numbers, "not") before such a
 // translation is shown. They are strict on purpose: a false alarm only means the cloud model answers instead.
 
 const DAYS: Array<[RegExp, string]> = [
@@ -23,6 +23,13 @@ const MONTHS: Array<[RegExp, string]> = [
   [/\boctober\b|अक्[टत]ू?ू?बर/giu, '10'],
   [/\bnovember\b|नवं?म?्?बर/giu, '11'],
   [/\bdecember\b|दिसं?म?्?बर/giu, '12'],
+]
+
+const WHEN: Array<[RegExp, string]> = [
+  [/\btoday\b|\btonight\b|(?<![\u0900-\u097F])आज(?![\u0900-\u097F])/giu, 'today'],
+  // Hindi has one word for both yesterday and tomorrow.
+  [/(?<!day after )\btomorrow\b|(?<!day before )\byesterday\b|(?<![\u0900-\u097F])कल(?![\u0900-\u097F])/giu, 'next'],
+  [/\bday after tomorrow\b|\bday before yesterday\b|(?<![\u0900-\u097F])परसों(?![\u0900-\u097F])/giu, 'two'],
 ]
 
 /** In order of appearance, so that "Wednesday, not Thursday" and "Thursday, not Wednesday" differ. */
@@ -65,10 +72,11 @@ export const keepsFacts = (source: string, target: unknown, lang: string) => {
   }
 
   // Day names and "not" can only be compared in the languages listed above.
-  if (!CHECKED.has(lang)) return !mentionsWeekday(s) && inOrder(s, MONTHS) === '' && !negated(s)
+  if (!CHECKED.has(lang)) return !mentionsWeekday(s) && inOrder(s, MONTHS) === '' && inOrder(s, WHEN) === '' && !negated(s)
   if (lang === 'hi' && !/[\u0900-\u097F]/.test(t)) return false
   if (lang === 'en' && /[\u0900-\u097F]/.test(t)) return false
   if (inOrder(s, DAYS) !== inOrder(t, DAYS)) return false
   if (inOrder(s, MONTHS) !== inOrder(t, MONTHS)) return false
+  if (inOrder(s, WHEN) !== inOrder(t, WHEN)) return false
   return !negated(s) || negated(t)
 }

@@ -31,7 +31,7 @@ const macMiniSuits = (text: string, targets: string[], policy: LanguagePolicy) =
   MAC_MINI_READS.test(text) &&
   targets.every((t) => usesMacMini(policy, t)) && text.length * targets.length <= MAC_MINI_MAX_OUTPUT
 
-const SCRIPT_NOTES: Record<string, string> = { pa: ' in Gurmukhi script', ur: ' in Urdu (Nastaliq) script' }
+const SCRIPT_NOTES: Record<string, string> = { pa: ' in Gurmukhi script' }
 const languageNames = new Intl.DisplayNames(['en'], { type: 'language' })
 /** "pa" -> "Punjabi in Gurmukhi script": a bare code is sometimes answered in the wrong language or script. */
 const describeLang = (code: string) => {
@@ -312,8 +312,9 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
       'Task: detect the input language and translate the text into each requested target language code. ' +
       'Return ONLY valid JSON (no markdown) with keys: ' +
       'detected_language (BCP-47 like "en", "es", "hi") and translations (object mapping target language code -> translated text). ' +
-      'Keep every day, date, number, name and negation exactly as in the input. ' +
-      `Target languages: ${targets.map((t) => `${t} = ${describeLang(t)}`).join('; ')}.`
+      // Do not ask to keep anything "exactly as in the input": the model then returns the text untranslated.
+      `Write each translation fully in its target language and script: ${targets.map((t) => `${t} = ${describeLang(t)}`).join('; ')}. ` +
+      'Do not leave anything out or change its meaning.'
 
     const promptText =
       prompt + '\n\nINPUT: ' + JSON.stringify({ text, targets }) + '\n\nOUTPUT JSON:'
@@ -324,9 +325,9 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
     }
 
     const [resolved, policy] = await Promise.all([resolving, getLanguagePolicy(supabaseAdmin as any)])
-    // The Mac mini model usually gets weekdays wrong in Hindi, so those sentences go straight to the cloud
-    // model. Someone over the limit has no cloud model left: there the check below decides.
-    const weekdayRisk = !overLimit && targets.some((t) => baseLang(t) !== 'en') && mentionsWeekday(text)
+    // The Mac mini model usually gets weekdays wrong in Hindi, so those sentences go to the cloud model
+    // first. When it is down or the user is over the limit, the check below decides if the Mac mini may answer.
+    const weekdayRisk = targets.some((t) => baseLang(t) !== 'en') && mentionsWeekday(text)
 
     const inputUnits = promptText.length
     let modelResult: Awaited<ReturnType<typeof runModelRequest>>
@@ -338,7 +339,8 @@ router.post('/', async (req: Request, res: Response): Promise<void> => {
         promptText,
         unitCounts: { inputUnits, outputUnits: 0 },
         selfHostedOnly: !!overLimit,
-        noSelfHosted: weekdayRisk || !macMiniSuits(text, targets, policy),
+        noSelfHosted: !macMiniSuits(text, targets, policy),
+        selfHostedLast: weekdayRisk,
         acceptSelfHosted: (json) => targets.every((t) => keepsFacts(text, (json as any)?.translations?.[t], baseLang(t))),
         allowedModels: resolved.allowed,
       })
