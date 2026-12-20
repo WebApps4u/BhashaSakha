@@ -28,13 +28,15 @@ import {
 import {
   DIRECTOR_ACTIONS,
   MISTAKE_TYPES,
-  SHORT_ANALYSIS_NOTE,
-  SHORT_EVALUATION_NOTE,
   SHORT_SUMMARY_NOTE,
   buildAnalysisPrompt,
   buildDirectorPrompt,
   buildEvaluationPrompt,
+  buildShortAnalysisPrompt,
+  buildShortEvaluationPrompt,
   buildSummaryPrompt,
+  expandShortAnalysis,
+  expandShortEvaluation,
 } from '../lib/interview/prompts.js'
 
 const router = Router()
@@ -280,9 +282,9 @@ router.post('/profiles/analyze', async (req: Request, res: Response): Promise<vo
         promptText,
         unitCounts: { inputUnits: promptText.length, outputUnits: 0 },
         generation: { temperature: 0.2, thinkingBudget: ANALYSIS_THINKING_BUDGET },
-        selfHostedNote: SHORT_ANALYSIS_NOTE,
+        selfHostedPromptText: buildShortAnalysisPrompt(input),
       })
-      analysis = result.output_json
+      analysis = result.self_hosted ? expandShortAnalysis(result.output_json) : result.output_json
     } catch (err) {
       return sendModelError(res, err, 'analyze')
     }
@@ -939,9 +941,9 @@ const evaluateThread = async ({
     promptText,
     unitCounts: { inputUnits: promptText.length, outputUnits: 0 },
     generation: { temperature: 0.2, thinkingBudget: EVALUATION_THINKING_BUDGET },
-    selfHostedNote: SHORT_EVALUATION_NOTE,
+    selfHostedPromptText: buildShortEvaluationPrompt({ config, profileFacts: profileFacts(analysis, resumeText), jdSummary: jdSummary(analysis), threadTranscript: transcript }),
   })
-  const out: any = result.output_json ?? {}
+  const out: any = (result.self_hosted ? expandShortEvaluation(result.output_json) : result.output_json) ?? {}
 
   const answerText = new Map(thread.answers.map((a) => [`T${a.seq}`, a.text]))
   let dropped = 0
@@ -1097,7 +1099,7 @@ router.post('/sessions/:id/evaluate', async (req: Request, res: Response): Promi
         promptText: summaryPrompt,
         unitCounts: { inputUnits: summaryPrompt.length, outputUnits: 0 },
         generation: { temperature: 0.3, thinkingBudget: EVALUATION_THINKING_BUDGET },
-        selfHostedNote: SHORT_SUMMARY_NOTE,
+        selfHostedPromptText: summaryPrompt + SHORT_SUMMARY_NOTE,
       })
       debrief = result.output_json ?? {}
     } catch (err) {

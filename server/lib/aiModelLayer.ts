@@ -566,7 +566,7 @@ export const runModelRequest = async ({
   noSelfHosted = false,
   selfHostedLast = false,
   acceptSelfHosted,
-  selfHostedNote = '',
+  selfHostedPromptText = promptText,
   allowedModels,
 }: {
   supabase: SupabaseLike
@@ -583,8 +583,8 @@ export const runModelRequest = async ({
   selfHostedLast?: boolean
   /** Checks the self-hosted model's answer; when it returns false the next provider answers instead. */
   acceptSelfHosted?: (json: unknown) => boolean
-  /** Added to the prompt for the self-hosted model only, which writes slowly and needs to be brief. */
-  selfHostedNote?: string
+  /** A briefer prompt for the self-hosted model only, which writes slowly. The result's self_hosted tells which one was answered. */
+  selfHostedPromptText?: string
   /** Already loaded by the caller for this same request. */
   allowedModels?: AllowedModel[]
 }) => {
@@ -683,7 +683,7 @@ export const runModelRequest = async ({
         const callOnce = async (gen = generation) =>
           provider.auth_type === 'google'
             ? await callGeminiGenerateContent({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText, generation: gen, timeoutMs: Math.min(timeoutMs, timeLeft()) })
-            : await callOpenAiChatCompletions({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText: selfHosted ? promptText + selfHostedNote : promptText, generation: gen, selfHosted, timeoutMs: Math.min(timeoutMs, Math.max(1_000, timeLeft())) }).catch((err) => {
+            : await callOpenAiChatCompletions({ baseUrl, apiKey: candidate.apiKey, model: mapping, promptText: selfHosted ? selfHostedPromptText : promptText, generation: gen, selfHosted, timeoutMs: Math.min(timeoutMs, Math.max(1_000, timeLeft())) }).catch((err) => {
                 if (!selfHosted) throw err
                 return { status: 0, ok: false, raw: 'timeout', content: '' }
               })

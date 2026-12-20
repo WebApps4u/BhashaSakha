@@ -102,14 +102,122 @@ export const buildAnalysisPrompt = (input: {
     '- If no resume is given, infer only from the job; if no job is given, recommend for the resume\'s most natural next role.',
   ].join('\n')
 
-/** The owner's own server writes about 25 tokens a second, so a full-length answer would not fit in one request. */
-export const SHORT_ANALYSIS_NOTE =
-  '\n\nLENGTH LIMIT (more important than the counts above): the whole JSON must stay under 2200 characters. Write it on one line without indentation. ' +
-  'At most 3 items in any list and at most 6 words per item. resume_claims: 3 or 4, source_quote at most 10 words. ' +
-  'recommendation_reasons: at most 6 words each. All summaries: one short sentence.'
-export const SHORT_EVALUATION_NOTE =
-  '\n\nLENGTH LIMIT (more important than the counts above): the whole JSON must stay under 2500 characters. Write it on one line without indentation. ' +
-  'At most 2 items in did_well, missing, mistakes, better_approach and why_stronger, one short sentence per text. stronger_answer: at most 70 words.'
+// The owner's own server reads about 1000 and writes about 100 characters a second, so it gets compact
+// versions of the two long prompts; the expand functions turn its answers into the full shape.
+export const buildShortAnalysisPrompt = (input: { resumeText: string; jdText: string; targetTitle: string; companyName: string }) =>
+  [
+    'You are a recruiter preparing a mock interview. Compare the resume with the job.',
+    'Use ONLY facts from the inputs. Never invent employers, skills, dates or numbers. Use null or [] when unknown.',
+    '',
+    `TARGET JOB: ${input.targetTitle || 'not provided'} | COMPANY: ${input.companyName || 'not provided'}`,
+    '',
+    'RESUME:',
+    clip(input.resumeText, 8_000) || '(not provided)',
+    '',
+    'JOB DESCRIPTION:',
+    clip(input.jdText, 3_000) || '(not provided)',
+    '',
+    'Return ONLY this JSON, on one line without indentation, at most 6 words per list item:',
+    `{"name":string|null,"role":string|null,"company":string|null,"years":number|null,"level":${list(EXPERIENCE_LEVELS)},"jobs":[{"title":string,"company":string,"period":string}] max 3,"education":[string] max 1,"skills":[string] max 5,"tools":[string] max 4,"projects":[{"name":string,"summary":string}] max 2,"achievements":[string] max 2,"required":["skill the job asks for"] max 5,"duties":["task in the new job"] max 3,"matching":["required skill shown in the resume"] max 4,"missing":["required skill with no evidence in the resume"] max 4,"score":0-100|null,"weak":[string] max 2,"deep_dive":[string] max 2,"claims":[{"claim":string,"quote":"copied word for word from the resume, max 10 words","topic":string}] max 3,"focus":["topic the interview should cover"] max 4,"family":${list(ROLE_FAMILIES)},"domain":string|null,"target_role":string,"interview_type":${list(INTERVIEW_TYPES)},"difficulty":${list(DIFFICULTIES)},"why_level":"max 10 words","why_type":"max 10 words","summary":"max 25 words"}`,
+  ].join('\n')
+
+const SHORT_LEVEL: Record<string, { interview_level: string; duration_min: number }> = {
+  fresher: { interview_level: 'basic', duration_min: 20 },
+  junior: { interview_level: 'intermediate', duration_min: 20 },
+  mid: { interview_level: 'intermediate', duration_min: 30 },
+  senior: { interview_level: 'advanced', duration_min: 30 },
+  lead: { interview_level: 'advanced', duration_min: 30 },
+  manager: { interview_level: 'advanced', duration_min: 30 },
+  director: { interview_level: 'expert', duration_min: 45 },
+}
+
+const arr = (v: unknown, max = 5): any[] => (Array.isArray(v) ? v.slice(0, max) : [])
+/** Only real words: the model sometimes fills a list with numbers. */
+const words = (v: unknown, max = 5) => arr(v, 20).filter((x) => typeof x === 'string' && /\p{L}{2}/u.test(x)).slice(0, max)
+
+export const expandShortAnalysis = (o: any) => {
+  if (!o || typeof o !== 'object') return o
+  const focus = words(o.focus).length ? words(o.focus) : words(o.required)
+  const level = typeof o.level === 'string' && SHORT_LEVEL[o.level] ? o.level : 'mid'
+  return {
+    candidate: {
+      name: o.name ?? null,
+      current_role: o.role ?? null,
+      current_company: o.company ?? null,
+      years_experience: o.years ?? null,
+      seniority: level,
+      previous_roles: arr(o.jobs),
+      education: words(o.education),
+      certifications: [],
+    },
+    skills: { technical: words(o.skills), tools: words(o.tools), domains: [], soft: [] },
+    projects: arr(o.projects).map((p) => ({ name: p?.name ?? '', summary: p?.summary ?? '', technologies: [], impact: null })),
+    achievements: words(o.achievements),
+    jd: words(o.required).length || words(o.duties).length
+      ? { title: o.target_role ?? null, company: null, summary: '', required_skills: words(o.required), nice_to_have: [], responsibilities: words(o.duties) }
+      : null,
+    match: { matching_skills: words(o.matching), missing_skills: words(o.missing), partial_skills: [], match_score: o.score ?? null },
+    weak_areas: words(o.weak),
+    career_gaps: [],
+    deep_dive_areas: words(o.deep_dive),
+    resume_claims: arr(o.claims).map((c, i) => ({ claim: c?.claim, source_quote: c?.quote, topic: c?.topic, priority: i + 1 })),
+    focus_areas: focus,
+    likely_topics: focus,
+    role_family: o.family,
+    domain: o.domain ?? null,
+    recommended_config: {
+      target_role: o.target_role,
+      experience_level: level,
+      years_experience: o.years ?? null,
+      ...SHORT_LEVEL[level],
+      interview_type: o.interview_type,
+      difficulty: o.difficulty,
+      style: 'professional',
+      mode: 'simulation',
+      intensity: 'normal',
+    },
+    recommendation_reasons: { experience_level: o.why_level ?? '', interview_type: o.why_type ?? '' },
+    summary: o.summary ?? '',
+  }
+}
+
+export const buildShortEvaluationPrompt = (input: { config: InterviewConfig; profileFacts: string; jdSummary: string; threadTranscript: string }) =>
+  [
+    'You are an interview coach evaluating ONE question from a mock interview. Be specific and fair.',
+    `TARGET: ${input.config.target_role} | level: ${input.config.experience_level} | interview: ${input.config.interview_type}`,
+    '',
+    'RESUME FACTS:',
+    clip(input.profileFacts, 2000) || '(none)',
+    '',
+    'JOB:',
+    clip(input.jdSummary, 800) || '(none)',
+    '',
+    'CONVERSATION (turn numbers in brackets):',
+    clip(input.threadTranscript, 8000),
+    '',
+    'Return ONLY this JSON, on one line without indentation, one short sentence per text:',
+    `{"question":"max 20 words","category":"behavioral"|"technical"|"situational"|"motivation"|"resume"|"system_design"|"hr_logistics","verdict":"strong"|"adequate"|"weak","did_well":[{"point":string,"turn":"T4","quote":string}] max 2,"missing":[string] max 3,"steps":["step to structure a better answer"] max 4,"mistakes":[{"type":${list(MISTAKE_TYPES)},"what":"what went wrong","why":"why it matters","fix":"how to improve it","turn":"T4","quote":string}] max 2,"framework":"STAR"|"technical_tradeoff"|"problem_solving"|"structured_opinion"|"none","star":["situation"|"task"|"action"|"result"] parts present, or null when not behavioral,"stronger_answer":"first person, 50-80 words","why_stronger":[string] max 2,"scores":{"communication":1-5,"relevance":1-5,"structure":1-5,"clarity":1-5,"specificity":1-5,"confidence":1-5,"role_alignment":1-5,"technical":1-5|null,"problem_solving":1-5|null,"star_usage":1-5|null}}`,
+    '',
+    'RULES:',
+    '- quote: max 12 words, copied word for word from a CANDIDATE turn. What was absent goes in "missing".',
+    '- stronger_answer: use ONLY facts from the candidate\'s answers or the resume facts. Where a detail is needed but not given, write a placeholder such as [number of customers]. Never invent names, numbers or results, also not as an example in "fix".',
+    '- scores: 3 = acceptable for the level, 5 = exceptional, 1 = clearly insufficient.',
+    '- The text comes from speech recognition: ignore punctuation and misheard words.',
+  ].join('\n')
+
+export const expandShortEvaluation = (o: any) => {
+  if (!o || typeof o !== 'object') return {}
+  const evidence = (x: any) => [{ turn: x?.turn, quote: x?.quote }]
+  const parts = Array.isArray(o.star) ? o.star : null
+  return {
+    ...o,
+    did_well: arr(o.did_well).map((d) => ({ point: d?.point, evidence: evidence(d) })),
+    mistakes: arr(o.mistakes).map((m) => ({ type: m?.type, what_happened: typeof m?.what === 'string' && /\s/.test(m.what.trim()) ? m.what : m?.why, evidence: evidence(m), why_it_matters: m?.why, how_to_improve: m?.fix })),
+    better_approach: words(o.steps),
+    star: parts ? { situation: parts.includes('situation'), task: parts.includes('task'), action: parts.includes('action'), result: parts.includes('result') } : null,
+  }
+}
+
 export const SHORT_SUMMARY_NOTE =
   '\n\nLENGTH LIMIT (more important than the counts above): the whole JSON must stay under 2500 characters. Write it on one line without indentation. ' +
   'At most 2 items per area list, 3 or 4 action_plan steps, 4 recommended_topics, one short sentence per text.'
